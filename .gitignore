@@ -14,7 +14,9 @@ logs/
 /bin/*.exe
 /bin/*.dll
 
-# IDE & OS
+# IDE, Python & OS
+__pycache__/
+*.pyc
 .vs/
 .vscode/
 *.user

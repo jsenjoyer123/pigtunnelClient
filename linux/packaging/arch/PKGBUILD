@@ -6,12 +6,13 @@ pkgdesc="PingTunnel VPN (TUN) & Mixed SOCKS5/HTTP Proxy Client for Linux (Manjar
 arch=('x86_64' 'aarch64')
 url="https://github.com/jsenjoyer123/pigtunnelClient"
 license=('MIT')
-depends=('iproute2' 'libcap')
+depends=('iproute2' 'libcap' 'python' 'python-gobject' 'gtk3')
 makedepends=('go' 'git' 'curl' 'unzip')
 optdepends=(
   'polkit: graphical root prompt for VPN mode from desktop menu'
   'systemd: resolvectl DNS integration'
 )
+install=pigtunnel.install
 source=(
   "pigtunnelClient::git+https://github.com/jsenjoyer123/pigtunnelClient.git"
   "pingtunnel::git+https://github.com/itismoej/pingtunnel.git"
@@ -47,13 +48,14 @@ build() {
 
 package() {
   install -Dm755 "${srcdir}/pigtunnel-linux" "${pkgdir}/usr/bin/pigtunnel-linux"
+  install -Dm755 "${srcdir}/pigtunnelClient/linux/gui/pigtunnel-gui" "${pkgdir}/usr/bin/pigtunnel-gui"
   install -Dm755 "${srcdir}/pingtunnel" "${pkgdir}/usr/lib/pigtunnel/core/pingtunnel"
 
   local t2s_bin
   t2s_bin="$(find "${srcdir}/t2s" -maxdepth 2 -type f -name 'tun2socks*' | head -n 1)"
   install -Dm755 "${t2s_bin}" "${pkgdir}/usr/lib/pigtunnel/core/tun2socks"
 
-  sed 's|/usr/local/bin/pigtunnel-linux|/usr/bin/pigtunnel-linux|g' \
+  sed 's|/usr/local/bin/pigtunnel-gui|/usr/bin/pigtunnel-gui|g' \
     "${srcdir}/pigtunnelClient/linux/packaging/pigtunnel-linux.desktop" \
     > "${srcdir}/pigtunnel-linux.desktop"
   install -Dm644 "${srcdir}/pigtunnel-linux.desktop" "${pkgdir}/usr/share/applications/pigtunnel-linux.desktop"

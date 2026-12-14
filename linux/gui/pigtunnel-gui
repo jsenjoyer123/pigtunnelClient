@@ -1,0 +1,650 @@
+#!/usr/bin/env python3
+"""
+PingTunnel Native Desktop GUI for Linux (Manjaro / Arch / Ubuntu / Fedora)
+Minimal dark GTK3 window matching the Windows WPF client:
+  - Paste pingtunnel://... link
+  - Switch VPN / Proxy
+  - Connect (elevates only the VPN backend via pkexec; Proxy runs unprivileged)
+  - Check external IP, live RTT / speed / uptime, collapsible logs & log file
+"""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+API_HOST = "127.0.0.1"
+API_PORT = 19080
+API_BASE = f"http://{API_HOST}:{API_PORT}"
+CONFIG_PATH = os.path.expanduser("~/.config/pigtunnel/profile.json")
+LOG_PATH = os.path.expanduser("~/.local/state/pigtunnel/client.log")
+
+
+def find_backend_binary():
+    for cand in (
+        "/usr/local/bin/pigtunnel-linux",
+        "/usr/bin/pigtunnel-linux",
+        os.path.expanduser("~/.local/bin/pigtunnel-linux"),
+    ):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    found = shutil.which("pigtunnel-linux")
+    return found or "pigtunnel-linux"
+
+
+def parse_pingtunnel_uri(raw):
+    raw = (raw or "").strip()
+    if not raw.lower().startswith("pingtunnel://"):
+        return None, "Ссылка должна начинаться с pingtunnel://"
+    rest = raw[len("pingtunnel://"):]
+    name = ""
+    if "#" in rest:
+        rest, frag = rest.split("#", 1)
+        name = urllib.parse.unquote(frag).strip()
+    if "?" in rest:
+        auth, query = rest.split("?", 1)
+    else:
+        auth, query = rest, ""
+    host = auth.strip().rstrip("/")
+    if not host:
+        return None, "Не указан адрес сервера"
+    params = {}
+    for pair in query.strip().split("&"):
+        pair = pair.strip()
+        if "=" not in pair:
+            continue
+        k, v = pair.split("=", 1)
+        params[k.strip().lower()] = urllib.parse.unquote(v.strip()).strip()
+
+    lport = 1080
+    for k in ("lport", "local_port", "port"):
+        if params.get(k):
+            try:
+                lport = int(params[k])
+            except ValueError:
+                return None, f"Некорректный порт: {params[k]}"
+            break
+
+    mode = params.get("mode", "proxy").lower()
+    if mode not in ("vpn", "proxy", "system_proxy"):
+        mode = "proxy"
+
+    has_auth = bool(params.get("key") or params.get("password") or (params.get("encrypt") and params.get("encrypt_key")))
+    if not has_auth:
+        return None, "В ссылке не указан key или password"
+
+    return {"host": host, "lport": lport, "mode": mode, "name": name}, ""
+
+
+def load_saved_uri():
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        host = d.get("server_host", "")
+        if not host:
+            return ""
+        port = d.get("server_port") or 0
+        addr = f"{host}:{port}" if port else host
+        q = [f"lport={d.get('local_port', 1080)}", f"mode={d.get('mode', 'vpn')}"]
+        if d.get("protocol_version") == "v3" and d.get("encrypt_key"):
+            q.append("password=" + urllib.parse.quote(str(d["encrypt_key"])))
+            if d.get("encrypt_mode"):
+                q.append("encrypt=" + str(d["encrypt_mode"]))
+        elif d.get("encrypt_mode") and d.get("encrypt_key"):
+            q.append("encrypt=" + str(d["encrypt_mode"]))
+            q.append("encrypt_key=" + urllib.parse.quote(str(d["encrypt_key"])))
+        elif d.get("key") is not None:
+            q.append(f"key={d['key']}")
+        res = f"pingtunnel://{addr}?" + "&".join(q)
+        if d.get("name"):
+            res += "#" + urllib.parse.quote(str(d["name"]))
+        return res
+    except Exception:
+        return ""
+
+
+def api_request(method, path, payload=None, timeout=3.0):
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Content-Type": "application/json"} if data is not None else {}
+    req = urllib.request.Request(API_BASE + path, data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+        return json.loads(raw) if raw else {}
+
+
+def fmt_speed(bps):
+    bps = float(bps or 0)
+    if bps < 1024:
+        return f"{int(bps)} B/s"
+    if bps < 1048576:
+        return f"{bps / 1024:.1f} KB/s"
+    return f"{bps / 1048576:.2f} MB/s"
+
+
+def fmt_uptime(sec):
+    sec = int(sec or 0)
+    return f"{sec // 3600:02d}:{(sec % 3600) // 60:02d}:{sec % 60:02d}"
+
+
+CSS = b"""
+window { background-color: #0f131a; color: #eef3fb; }
+.card { background-color: #161c26; border: 1px solid #2a3446; border-radius: 12px; padding: 12px; }
+.title { font-size: 16px; font-weight: 700; color: #eef3fb; }
+.muted { font-size: 12px; color: #8b99b0; }
+.err { font-size: 12px; color: #ef4444; }
+.ok { font-size: 12px; color: #22c55e; }
+.warn { font-size: 12px; color: #f59e0b; }
+entry {
+  background-color: #0b0e14; color: #eef3fb; border: 1px solid #2a3446;
+  border-radius: 9px; padding: 8px 10px; caret-color: #3b82f6;
+}
+entry:focus { border-color: #3b82f6; }
+button {
+  background-image: none; background-color: #1d2533; color: #eef3fb;
+  border: 1px solid #2a3446; border-radius: 9px; padding: 7px 12px;
+  font-weight: 600;
+}
+button:hover { border-color: #3b82f6; }
+button.mode-active { background-color: #3b82f6; border-color: #3b82f6; color: #ffffff; }
+button.primary {
+  background-color: #3b82f6; border-color: #3b82f6; color: #ffffff;
+  font-size: 15px; font-weight: 700; padding: 12px; border-radius: 11px;
+}
+button.primary:hover { background-color: #2563eb; }
+button.danger {
+  background-color: #dc2626; border-color: #dc2626; color: #ffffff;
+  font-size: 15px; font-weight: 700; padding: 12px; border-radius: 11px;
+}
+button.danger:hover { background-color: #b91c1c; }
+button.linkbtn { background-color: transparent; border-color: transparent; color: #8b99b0; padding: 3px 6px; }
+button.linkbtn:hover { color: #eef3fb; }
+textview, textview text {
+  background-color: #0a0d12; color: #c8d4e6; font-family: monospace; font-size: 11px;
+}
+"""
+
+
+def run_gtk_gui():
+    import gi
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gdk, GLib, Gtk
+
+    provider = Gtk.CssProvider()
+    provider.load_from_data(CSS)
+    Gtk.StyleContext.add_provider_for_screen(
+        Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+    )
+
+    class PingTunnelWindow(Gtk.Window):
+        def __init__(self):
+            super().__init__(title="PingTunnel")
+            self.set_default_size(445, 390)
+            self.set_resizable(True)
+            self.set_border_width(16)
+
+            self.mode = "vpn"
+            self.local_port = 1080
+            self.connected = False
+            self.busy = False
+            self.proc = None
+            self.local_logs = []
+            self.logs_expanded = False
+            self.backend_bin = find_backend_binary()
+
+            root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+            self.add(root)
+
+            # Header: dot + title + [VPN | Proxy]
+            hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            self.dot_lbl = Gtk.Label(label="●")
+            self.dot_lbl.get_style_context().add_class("muted")
+            title_lbl = Gtk.Label(label="PingTunnel")
+            title_lbl.get_style_context().add_class("title")
+            hdr.pack_start(self.dot_lbl, False, False, 0)
+            hdr.pack_start(title_lbl, False, False, 0)
+
+            mode_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+            self.btn_vpn = Gtk.Button(label="VPN")
+            self.btn_proxy = Gtk.Button(label="Прокси")
+            self.btn_vpn.connect("clicked", lambda *_: self.set_mode("vpn"))
+            self.btn_proxy.connect("clicked", lambda *_: self.set_mode("proxy"))
+            mode_box.pack_start(self.btn_vpn, False, False, 0)
+            mode_box.pack_start(self.btn_proxy, False, False, 0)
+            hdr.pack_end(mode_box, False, False, 0)
+            root.pack_start(hdr, False, False, 0)
+
+            # URI entry + Paste button
+            uri_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            self.uri_entry = Gtk.Entry()
+            self.uri_entry.set_placeholder_text("pingtunnel://server?lport=1080&mode=vpn&key=...")
+            self.uri_entry.connect("changed", self.on_uri_changed)
+            self.uri_entry.connect("activate", lambda *_: self.on_main_clicked())
+            paste_btn = Gtk.Button(label="Вставить")
+            paste_btn.connect("clicked", self.on_paste)
+            uri_row.pack_start(self.uri_entry, True, True, 0)
+            uri_row.pack_start(paste_btn, False, False, 0)
+            root.pack_start(uri_row, False, False, 0)
+
+            self.hint_lbl = Gtk.Label(label="Вставьте ссылку pingtunnel://")
+            self.hint_lbl.set_xalign(0.0)
+            self.hint_lbl.set_line_wrap(True)
+            self.hint_lbl.get_style_context().add_class("muted")
+            root.pack_start(self.hint_lbl, False, False, 0)
+
+            # Primary Connect / Disconnect button
+            self.main_btn = Gtk.Button(label="Подключить")
+            self.main_btn.get_style_context().add_class("primary")
+            self.main_btn.connect("clicked", lambda *_: self.on_main_clicked())
+            root.pack_start(self.main_btn, False, False, 0)
+
+            # Status card
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            card.get_style_context().add_class("card")
+
+            self.status_lbl = Gtk.Label(label="Отключено")
+            self.status_lbl.set_xalign(0.0)
+            self.status_lbl.set_line_wrap(True)
+            card.pack_start(self.status_lbl, False, False, 0)
+
+            stats_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            self.speed_lbl = Gtk.Label(label="↓ 0 B/s   ↑ 0 B/s")
+            self.speed_lbl.get_style_context().add_class("muted")
+            self.rtt_lbl = Gtk.Label(label="RTT: —")
+            self.rtt_lbl.get_style_context().add_class("muted")
+            self.up_lbl = Gtk.Label(label="00:00:00")
+            self.up_lbl.get_style_context().add_class("muted")
+            stats_row.pack_start(self.speed_lbl, False, False, 0)
+            stats_row.pack_start(self.rtt_lbl, True, True, 0)
+            stats_row.pack_end(self.up_lbl, False, False, 0)
+            card.pack_start(stats_row, False, False, 0)
+
+            act_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            self.probe_btn = Gtk.Button(label="Проверить IP")
+            self.probe_btn.set_sensitive(False)
+            self.probe_btn.connect("clicked", lambda *_: self.on_probe_clicked())
+            self.copy_btn = Gtk.Button(label="Копировать прокси")
+            self.copy_btn.connect("clicked", self.on_copy_proxy)
+            act_row.pack_start(self.probe_btn, True, True, 0)
+            act_row.pack_start(self.copy_btn, True, True, 0)
+            card.pack_start(act_row, False, False, 0)
+
+            self.probe_lbl = Gtk.Label(label="")
+            self.probe_lbl.set_xalign(0.0)
+            self.probe_lbl.set_line_wrap(True)
+            self.probe_lbl.set_selectable(True)
+            self.probe_lbl.get_style_context().add_class("ok")
+            card.pack_start(self.probe_lbl, False, False, 0)
+            root.pack_start(card, False, False, 0)
+
+            # Footer: Logs toggle + Open log file
+            foot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            self.logs_btn = Gtk.Button(label="Логи ▾")
+            self.logs_btn.get_style_context().add_class("linkbtn")
+            self.logs_btn.connect("clicked", self.on_toggle_logs)
+            open_log_btn = Gtk.Button(label="Файл лога")
+            open_log_btn.get_style_context().add_class("linkbtn")
+            open_log_btn.connect("clicked", self.on_open_log_file)
+            foot.pack_start(self.logs_btn, False, False, 0)
+            foot.pack_end(open_log_btn, False, False, 0)
+            root.pack_start(foot, False, False, 0)
+
+            # Collapsible logs view
+            self.log_scroll = Gtk.ScrolledWindow()
+            self.log_scroll.set_min_content_height(170)
+            self.log_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+            self.log_view = Gtk.TextView()
+            self.log_view.set_editable(False)
+            self.log_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+            self.log_buf = self.log_view.get_buffer()
+            self.log_scroll.add(self.log_view)
+            self.log_scroll.set_no_show_all(True)
+            self.log_scroll.hide()
+            root.pack_start(self.log_scroll, True, True, 0)
+
+            self.connect("delete-event", self.on_close)
+
+            # Load saved profile or CLI arg
+            initial = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1].startswith("pingtunnel://") else load_saved_uri()
+            if initial:
+                self.uri_entry.set_text(initial)
+            else:
+                self.set_mode("vpn", update_uri=False)
+
+            GLib.timeout_add(900, self.poll_backend)
+
+        def set_mode(self, mode, update_uri=True):
+            self.mode = mode
+            for btn, active in ((self.btn_vpn, mode == "vpn"), (self.btn_proxy, mode != "vpn")):
+                ctx = btn.get_style_context()
+                if active:
+                    ctx.add_class("mode-active")
+                else:
+                    ctx.remove_class("mode-active")
+            if update_uri:
+                txt = self.uri_entry.get_text().strip()
+                if "mode=" in txt:
+                    new_txt = re.sub(r"mode=(vpn|proxy|system_proxy)", f"mode={mode}", txt, flags=re.I)
+                    if new_txt != txt:
+                        self.uri_entry.set_text(new_txt)
+            self.refresh_hint(sync_mode=False)
+
+        def on_uri_changed(self, *_):
+            self.refresh_hint(sync_mode=True)
+
+        def refresh_hint(self, sync_mode=True):
+            raw = self.uri_entry.get_text().strip()
+            ctx = self.hint_lbl.get_style_context()
+            ctx.remove_class("err")
+            ctx.add_class("muted")
+            if not raw:
+                self.hint_lbl.set_text("Вставьте ссылку pingtunnel://")
+                return False
+            parsed, err = parse_pingtunnel_uri(raw)
+            if not parsed:
+                ctx.remove_class("muted")
+                ctx.add_class("err")
+                self.hint_lbl.set_text(err)
+                return False
+            self.local_port = parsed["lport"]
+            if sync_mode:
+                m = "vpn" if parsed["mode"] == "vpn" else "proxy"
+                if m != self.mode:
+                    self.set_mode(m, update_uri=False)
+            mode_ru = "VPN (TUN)" if self.mode == "vpn" else "Прокси (SOCKS5+HTTP)"
+            self.hint_lbl.set_text(f"{parsed['host']} • {mode_ru} • порт {self.local_port}")
+            return True
+
+        def on_paste(self, *_):
+            cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+            txt = cb.wait_for_text()
+            if txt:
+                self.uri_entry.set_text(txt.strip())
+
+        def on_copy_proxy(self, *_):
+            ep = f"127.0.0.1:{self.local_port}"
+            cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+            cb.set_text(ep, -1)
+            self.set_probe_text(f"Прокси скопирован: {ep}", ok=True)
+
+        def on_toggle_logs(self, *_):
+            self.logs_expanded = not self.logs_expanded
+            if self.logs_expanded:
+                self.log_scroll.show()
+                self.log_view.show()
+                self.logs_btn.set_label("Логи ▴")
+            else:
+                self.log_scroll.hide()
+                self.logs_btn.set_label("Логи ▾")
+                self.resize(445, 390)
+
+        def on_open_log_file(self, *_):
+            os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
+            if not os.path.exists(LOG_PATH):
+                open(LOG_PATH, "a", encoding="utf-8").close()
+            subprocess.Popen(["xdg-open", LOG_PATH], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        def set_probe_text(self, text, ok=True):
+            ctx = self.probe_lbl.get_style_context()
+            ctx.remove_class("ok")
+            ctx.remove_class("warn")
+            ctx.add_class("ok" if ok else "warn")
+            self.probe_lbl.set_text(text)
+
+        def append_local_log(self, line):
+            self.local_logs.append(line.rstrip())
+            if len(self.local_logs) > 300:
+                self.local_logs = self.local_logs[-300:]
+
+        def on_main_clicked(self):
+            if self.busy:
+                return
+            if self.connected or self.proc is not None:
+                self.disconnect_tunnel()
+            else:
+                self.connect_tunnel()
+
+        def connect_tunnel(self):
+            if not self.refresh_hint(sync_mode=False):
+                return
+            uri_str = self.uri_entry.get_text().strip()
+            self.busy = True
+            self.set_probe_text("", ok=True)
+            self.main_btn.set_sensitive(False)
+            self.main_btn.set_label("Подключение...")
+            self.status_lbl.set_text("Запуск ядра (в режиме VPN введите пароль системы)...")
+            self.local_logs.clear()
+
+            cmd = [self.backend_bin, "connect", uri_str, "--mode", self.mode, "--api", f"{API_HOST}:{API_PORT}"]
+            if self.mode == "vpn" and os.geteuid() != 0:
+                if shutil.which("pkexec"):
+                    cmd = ["pkexec"] + cmd
+                else:
+                    self.busy = False
+                    self.main_btn.set_sensitive(True)
+                    self.main_btn.set_label("Подключить")
+                    self.status_lbl.set_text("Не найден pkexec — запустите sudo pigtunnel-linux ui или переключитесь в Прокси.")
+                    return
+
+            def worker():
+                try:
+                    p = subprocess.Popen(
+                        cmd,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        bufsize=1,
+                    )
+                    self.proc = p
+
+                    def reader():
+                        assert p.stdout is not None
+                        for line in p.stdout:
+                            self.append_local_log(line)
+                        rc = p.wait()
+                        GLib.idle_add(self.on_proc_exited, rc)
+
+                    threading.Thread(target=reader, daemon=True).start()
+
+                    # Wait up to 25s (allows time for user to enter pkexec password)
+                    deadline = time.time() + 25.0
+                    while time.time() < deadline:
+                        if p.poll() is not None:
+                            return
+                        try:
+                            st = api_request("GET", "/api/state", timeout=1.0)
+                            if st.get("status") == "connected":
+                                GLib.idle_add(self.apply_state, st)
+                                return
+                        except Exception:
+                            pass
+                        time.sleep(0.35)
+                    GLib.idle_add(self.on_connect_timeout)
+                except Exception as exc:
+                    GLib.idle_add(self.on_connect_error, str(exc))
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def on_connect_timeout(self):
+            self.busy = False
+            self.main_btn.set_sensitive(True)
+            if not self.connected:
+                self.main_btn.set_label("Подключить")
+                self.status_lbl.set_text("Таймаут запуска. Откройте «Логи ▾» для подробностей.")
+
+        def on_connect_error(self, msg):
+            self.busy = False
+            self.proc = None
+            self.main_btn.set_sensitive(True)
+            self.main_btn.set_label("Подключить")
+            self.status_lbl.set_text(f"Ошибка запуска: {msg}")
+
+        def on_proc_exited(self, rc):
+            was_connected = self.connected
+            self.proc = None
+            self.connected = False
+            self.busy = False
+            self.main_btn.set_sensitive(True)
+            self.main_btn.set_label("Подключить")
+            ctx = self.main_btn.get_style_context()
+            ctx.remove_class("danger")
+            ctx.add_class("primary")
+            self.probe_btn.set_sensitive(False)
+            self.set_dot_class("muted")
+            if rc != 0 and not was_connected:
+                tail = self.local_logs[-1] if self.local_logs else f"код {rc}"
+                self.status_lbl.set_text(f"Не подключено: {tail}")
+            else:
+                self.status_lbl.set_text("Отключено")
+            self.refresh_log_view()
+
+        def disconnect_tunnel(self):
+            self.busy = True
+            self.main_btn.set_sensitive(False)
+            self.main_btn.set_label("Отключение...")
+
+            def worker():
+                try:
+                    api_request("POST", "/api/shutdown", {}, timeout=4.0)
+                except Exception:
+                    if self.proc and self.proc.poll() is None:
+                        try:
+                            self.proc.terminate()
+                        except Exception:
+                            pass
+                time.sleep(0.5)
+                GLib.idle_add(self.finish_disconnect)
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def finish_disconnect(self):
+            self.busy = False
+            self.connected = False
+            self.main_btn.set_sensitive(True)
+            self.main_btn.set_label("Подключить")
+            ctx = self.main_btn.get_style_context()
+            ctx.remove_class("danger")
+            ctx.add_class("primary")
+            self.probe_btn.set_sensitive(False)
+            self.status_lbl.set_text("Отключено")
+            self.set_dot_class("muted")
+
+        def on_probe_clicked(self):
+            self.probe_btn.set_sensitive(False)
+            self.set_probe_text("Проверяю IP через туннель...", ok=True)
+
+            def worker():
+                try:
+                    res = api_request("POST", "/api/test", {}, timeout=9.0)
+                    msg = f"{res.get('message', '')} • {res.get('latency_ms', 0)} мс" if res.get("success") else res.get("message", "Ошибка")
+                    GLib.idle_add(self.finish_probe, bool(res.get("success")), msg)
+                except Exception as exc:
+                    GLib.idle_add(self.finish_probe, False, f"Ошибка проверки: {exc}")
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def finish_probe(self, ok, msg):
+            self.set_probe_text(msg, ok=ok)
+            self.probe_btn.set_sensitive(self.connected)
+
+        def set_dot_class(self, cls):
+            ctx = self.dot_lbl.get_style_context()
+            for c in ("muted", "ok", "warn", "err"):
+                ctx.remove_class(c)
+            ctx.add_class(cls)
+
+        def apply_state(self, st):
+            status = st.get("status", "disconnected")
+            self.connected = status == "connected"
+            if self.connected:
+                self.busy = False
+            self.status_lbl.set_text(st.get("message", ""))
+            self.speed_lbl.set_text(f"↓ {fmt_speed(st.get('rx_bps'))}   ↑ {fmt_speed(st.get('tx_bps'))}")
+            rtt = st.get("pong_rtt_ms")
+            self.rtt_lbl.set_text(f"RTT: {rtt:.1f} мс" if rtt is not None else "RTT: —")
+            self.up_lbl.set_text(fmt_uptime(st.get("uptime_sec")))
+            self.probe_btn.set_sensitive(self.connected)
+
+            btn_ctx = self.main_btn.get_style_context()
+            if self.connected:
+                self.main_btn.set_sensitive(True)
+                self.main_btn.set_label("Отключить")
+                btn_ctx.remove_class("primary")
+                btn_ctx.add_class("danger")
+                self.set_dot_class("ok")
+            elif status == "connecting":
+                self.set_dot_class("warn")
+            elif status == "error":
+                self.set_dot_class("err")
+
+        def refresh_log_view(self, api_lines=None):
+            if not self.logs_expanded:
+                return
+            if api_lines is not None:
+                text = "\n".join(
+                    f"[{e.get('timestamp', '')[11:]}] [{e.get('source', '')}] {e.get('message', '')}"
+                    for e in api_lines[-200:]
+                )
+            else:
+                text = "\n".join(self.local_logs[-200:])
+            self.log_buf.set_text(text)
+            end_iter = self.log_buf.get_end_iter()
+            self.log_view.scroll_to_iter(end_iter, 0.0, False, 0.0, 1.0)
+
+        def poll_backend(self):
+            def worker():
+                try:
+                    st = api_request("GET", "/api/state", timeout=1.0)
+                    logs = api_request("GET", "/api/logs", timeout=1.0) if self.logs_expanded else None
+                    GLib.idle_add(self._on_poll_ok, st, logs)
+                except Exception:
+                    if self.logs_expanded and self.local_logs:
+                        GLib.idle_add(self.refresh_log_view, None)
+
+            threading.Thread(target=worker, daemon=True).start()
+            return True
+
+        def _on_poll_ok(self, st, logs):
+            self.apply_state(st)
+            if logs is not None:
+                self.refresh_log_view(logs)
+
+        def on_close(self, *_):
+            if self.connected or self.proc is not None:
+                try:
+                    api_request("POST", "/api/shutdown", {}, timeout=3.0)
+                except Exception:
+                    if self.proc and self.proc.poll() is None:
+                        try:
+                            self.proc.terminate()
+                        except Exception:
+                            pass
+            Gtk.main_quit()
+            return False
+
+    win = PingTunnelWindow()
+    win.show_all()
+    Gtk.main()
+
+
+def main():
+    try:
+        run_gtk_gui()
+    except ImportError as exc:
+        print(
+            f"GTK3 (python-gobject) не найден ({exc}).\n"
+            "На Manjaro / Arch установите: sudo pacman -S --needed python-gobject gtk3\n"
+            "Открываю встроенный Web UI (http://127.0.0.1:19080)...",
+            file=sys.stderr,
+        )
+        os.execvp(find_backend_binary(), [find_backend_binary(), "ui"])
+
+
+if __name__ == "__main__":
+    main()

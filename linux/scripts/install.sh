@@ -72,15 +72,18 @@ if [[ "${USER_ONLY}" -eq 1 ]]; then
   CORE_DIR="${HOME}/.local/share/pigtunnel/core"
   mkdir -p "${BIN_DIR}" "${CORE_DIR}"
   install -m 755 "${TMP_DIR}/pigtunnel-linux" "${BIN_DIR}/pigtunnel-linux"
+  if [[ -f "${LINUX_DIR}/gui/pigtunnel-gui" ]]; then
+    install -m 755 "${LINUX_DIR}/gui/pigtunnel-gui" "${BIN_DIR}/pigtunnel-gui"
+  fi
   install -m 755 "${TMP_DIR}/pingtunnel" "${CORE_DIR}/pingtunnel"
   install -m 755 "${T2S_BIN}" "${CORE_DIR}/tun2socks"
   echo ""
   echo "Installed (user mode):"
-  echo "  Binary: ${BIN_DIR}/pigtunnel-linux"
+  echo "  GUI:    ${BIN_DIR}/pigtunnel-gui"
+  echo "  CLI:    ${BIN_DIR}/pigtunnel-linux"
   echo "  Core:   ${CORE_DIR}/{pingtunnel,tun2socks}"
   echo ""
-  echo "Run Web UI (Proxy mode): ${BIN_DIR}/pigtunnel-linux ui"
-  echo "Run Web UI (VPN mode):   sudo ${BIN_DIR}/pigtunnel-linux ui"
+  echo "Run Native GUI: ${BIN_DIR}/pigtunnel-gui"
 else
   SUDO=""
   if [[ ${EUID} -ne 0 ]]; then
@@ -88,6 +91,9 @@ else
   fi
   ${SUDO} install -d /usr/local/bin /usr/local/lib/pigtunnel/core
   ${SUDO} install -m 755 "${TMP_DIR}/pigtunnel-linux" /usr/local/bin/pigtunnel-linux
+  if [[ -f "${LINUX_DIR}/gui/pigtunnel-gui" ]]; then
+    ${SUDO} install -m 755 "${LINUX_DIR}/gui/pigtunnel-gui" /usr/local/bin/pigtunnel-gui
+  fi
   ${SUDO} install -m 755 "${TMP_DIR}/pingtunnel" /usr/local/lib/pigtunnel/core/pingtunnel
   ${SUDO} install -m 755 "${T2S_BIN}" /usr/local/lib/pigtunnel/core/tun2socks
 
@@ -100,12 +106,19 @@ else
     ${SUDO} install -Dm644 "${LINUX_DIR}/packaging/pigtunnel-linux.desktop" /usr/share/applications/pigtunnel-linux.desktop || true
   fi
 
+  if ! python3 -c "import gi; gi.require_version('Gtk','3.0'); from gi.repository import Gtk" >/dev/null 2>&1; then
+    echo ""
+    echo "NOTE: For the native GTK3 desktop window, install python-gobject + gtk3:"
+    echo "  Manjaro / Arch:  sudo pacman -S --needed python-gobject gtk3"
+    echo "  Ubuntu / Debian: sudo apt install -y python3-gi gir1.2-gtk-3.0"
+  fi
+
   echo ""
-  echo "Done! Installed to /usr/local/bin/pigtunnel-linux and /usr/local/lib/pigtunnel/core/"
+  echo "Done! Installed to /usr/local/bin/{pigtunnel-gui,pigtunnel-linux} and /usr/local/lib/pigtunnel/core/"
   echo ""
   echo "Quick start:"
+  echo "  Native Desktop GUI:   pigtunnel-gui   (or 'PingTunnel Client' in App Menu)"
   echo "  Web UI (VPN + Proxy): sudo pigtunnel-linux ui"
-  echo "  Web UI (Proxy only):  pigtunnel-linux ui"
   echo "  CLI VPN + IP check:   sudo pigtunnel-linux connect \"pingtunnel://HOST?lport=1080&mode=vpn&key=KEY\" --test"
   echo "  CLI Proxy + IP check: pigtunnel-linux connect \"pingtunnel://HOST?lport=1080&mode=proxy&key=KEY\" --test"
 fi
