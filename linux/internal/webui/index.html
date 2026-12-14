@@ -1,0 +1,291 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>PingTunnel — Linux</title>
+  <style>
+    :root {
+      --bg: #0f131a; --card: #161c26; --card2: #1d2533; --border: #2a3446;
+      --text: #eef3fb; --muted: #8b99b0; --accent: #3b82f6; --accent2: #2563eb;
+      --ok: #22c55e; --warn: #f59e0b; --err: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+      background: radial-gradient(circle at top, #182235 0%, var(--bg) 60%);
+      color: var(--text); font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+      padding: 20px;
+    }
+    .app {
+      width: 100%; max-width: 460px; background: var(--card); border: 1px solid var(--border);
+      border-radius: 16px; padding: 20px; box-shadow: 0 20px 50px rgba(0,0,0,.45);
+    }
+    .top { display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px; }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); transition: .2s; }
+    .dot.connected { background: var(--ok); box-shadow: 0 0 10px var(--ok); }
+    .dot.connecting { background: var(--warn); }
+    .dot.error { background: var(--err); }
+    .seg { display: inline-flex; background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 3px; }
+    .seg button {
+      border: 0; background: transparent; color: var(--muted); padding: 5px 12px;
+      border-radius: 7px; font-weight: 600; cursor: pointer; font-size: 12px;
+    }
+    .seg button.active { background: var(--accent); color: #fff; }
+    .input-row { display: flex; gap: 8px; }
+    input[type=text] {
+      flex: 1; background: var(--bg); border: 1px solid var(--border); border-radius: 10px;
+      color: var(--text); padding: 10px 12px; font-size: 13px; outline: none;
+    }
+    input[type=text]:focus { border-color: var(--accent); }
+    .btn-sec {
+      background: var(--card2); border: 1px solid var(--border); color: var(--text);
+      border-radius: 10px; padding: 0 12px; cursor: pointer; font-weight: 600; font-size: 12px;
+    }
+    .btn-sec:hover { border-color: var(--accent); }
+    .hint { margin: 8px 2px 14px; font-size: 12px; color: var(--muted); min-height: 18px; }
+    .hint.bad { color: var(--err); }
+    .btn-main {
+      width: 100%; border: 0; border-radius: 12px; padding: 13px; font-size: 15px; font-weight: 700;
+      cursor: pointer; background: var(--accent); color: #fff; transition: .15s;
+    }
+    .btn-main:hover:not(:disabled) { background: var(--accent2); }
+    .btn-main.connected { background: var(--err); }
+    .btn-main:disabled { opacity: .45; cursor: not-allowed; }
+    .status-box {
+      margin-top: 14px; background: var(--bg); border: 1px solid var(--border);
+      border-radius: 12px; padding: 12px;
+    }
+    .status-line { font-size: 13px; font-weight: 600; }
+    .stats { display: flex; justify-content: space-between; margin-top: 8px; font-size: 12px; color: var(--muted); }
+    .actions { display: flex; gap: 8px; margin-top: 10px; }
+    .actions button { flex: 1; padding: 8px; }
+    .probe { margin-top: 8px; font-size: 12px; color: var(--ok); word-break: break-word; }
+    .probe.fail { color: var(--warn); }
+    .footer { display: flex; justify-content: space-between; align-items: center; margin-top: 12px; font-size: 12px; color: var(--muted); }
+    .link-btn { background: none; border: 0; color: var(--muted); cursor: pointer; padding: 2px 4px; font-size: 12px; }
+    .link-btn:hover { color: var(--text); }
+    pre.logs {
+      margin: 10px 0 0; background: #0a0d12; border: 1px solid var(--border); border-radius: 10px;
+      padding: 10px; max-height: 220px; overflow: auto; font: 11px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+      color: #c8d4e6; white-space: pre-wrap; word-break: break-all; display: none;
+    }
+    pre.logs.open { display: block; }
+    .root-warn {
+      margin-bottom: 10px; font-size: 11px; color: var(--warn); background: rgba(245,158,11,.1);
+      border: 1px solid rgba(245,158,11,.3); border-radius: 8px; padding: 6px 10px; display: none;
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <div class="top">
+      <div class="brand"><span id="dot" class="dot"></span>PingTunnel Linux</div>
+      <div class="seg">
+        <button id="mVpn" class="active" onclick="setMode('vpn')">VPN</button>
+        <button id="mProxy" onclick="setMode('proxy')">Прокси</button>
+      </div>
+    </div>
+
+    <div id="rootWarn" class="root-warn">Запущено без root: доступен режим «Прокси». Для VPN запустите через <code>sudo pigtunnel-linux ui</code>.</div>
+
+    <div class="input-row">
+      <input id="uriInput" type="text" placeholder="pingtunnel://server?lport=1080&mode=vpn&key=..." oninput="onUriInput()" />
+      <button class="btn-sec" onclick="pasteUri()">Вставить</button>
+    </div>
+    <div id="hint" class="hint">Вставьте ссылку pingtunnel://</div>
+
+    <button id="mainBtn" class="btn-main" onclick="toggleConnect()">Подключить</button>
+
+    <div class="status-box">
+      <div id="statusMsg" class="status-line">Отключено</div>
+      <div class="stats">
+        <span id="speed">↓ 0 B/s  ↑ 0 B/s</span>
+        <span id="rtt">RTT: —</span>
+        <span id="uptime">00:00:00</span>
+      </div>
+      <div class="actions">
+        <button id="probeBtn" class="btn-sec" onclick="checkIp()" disabled>Проверить IP</button>
+        <button id="copyProxyBtn" class="btn-sec" onclick="copyProxy()">Копировать прокси</button>
+      </div>
+      <div id="probeOut" class="probe"></div>
+    </div>
+
+    <div class="footer">
+      <button class="link-btn" onclick="toggleLogs()" id="logsToggle">Логи ▾</button>
+      <span id="logPath" title="Файл лога"></span>
+    </div>
+    <pre id="logsBox" class="logs"></pre>
+  </div>
+
+<script>
+let mode = 'vpn';
+let curStatus = 'disconnected';
+let localPort = 1080;
+let logsOpen = false;
+let initialized = false;
+
+function setMode(m) {
+  mode = m;
+  document.getElementById('mVpn').classList.toggle('active', m === 'vpn');
+  document.getElementById('mProxy').classList.toggle('active', m !== 'vpn');
+  const inp = document.getElementById('uriInput');
+  if (inp.value.includes('mode=')) {
+    inp.value = inp.value.replace(/mode=(vpn|proxy|system_proxy)/i, 'mode=' + m);
+  }
+  onUriInput(false);
+}
+
+async function pasteUri() {
+  try {
+    const t = await navigator.clipboard.readText();
+    if (t) { document.getElementById('uriInput').value = t.trim(); onUriInput(true); }
+  } catch (e) {
+    document.getElementById('uriInput').focus();
+  }
+}
+
+let parseTimer = null;
+function onUriInput(syncMode = true) {
+  clearTimeout(parseTimer);
+  parseTimer = setTimeout(async () => {
+    const val = document.getElementById('uriInput').value.trim();
+    const hint = document.getElementById('hint');
+    if (!val) { hint.textContent = 'Вставьте ссылку pingtunnel://'; hint.className = 'hint'; return; }
+    const r = await fetch('/api/parse', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({uri: val}) });
+    const d = await r.json();
+    if (d.valid) {
+      localPort = d.profile.local_port || 1080;
+      if (syncMode && d.profile.mode) {
+        mode = d.profile.mode === 'vpn' ? 'vpn' : 'proxy';
+        document.getElementById('mVpn').classList.toggle('active', mode === 'vpn');
+        document.getElementById('mProxy').classList.toggle('active', mode !== 'vpn');
+      }
+      hint.textContent = `${d.profile.server_host} • ${mode === 'vpn' ? 'VPN (TUN)' : 'Прокси'} • порт ${localPort}`;
+      hint.className = 'hint';
+    } else {
+      hint.textContent = d.error || 'Некорректная ссылка';
+      hint.className = 'hint bad';
+    }
+  }, 120);
+}
+
+async function toggleConnect() {
+  const btn = document.getElementById('mainBtn');
+  btn.disabled = true;
+  document.getElementById('probeOut').textContent = '';
+  try {
+    if (curStatus === 'connected' || curStatus === 'connecting') {
+      await fetch('/api/disconnect', { method: 'POST' });
+    } else {
+      const val = document.getElementById('uriInput').value.trim();
+      const r = await fetch('/api/connect', {
+        method: 'POST',
+        headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ uri: val, mode })
+      });
+      if (!r.ok) {
+        const d = await r.json().catch(() => ({}));
+        document.getElementById('probeOut').textContent = d.error || 'Ошибка подключения';
+        document.getElementById('probeOut').className = 'probe fail';
+      }
+    }
+  } finally {
+    btn.disabled = false;
+    await pollState();
+  }
+}
+
+async function checkIp() {
+  const out = document.getElementById('probeOut');
+  const pb = document.getElementById('probeBtn');
+  pb.disabled = true;
+  out.textContent = 'Проверяю IP через туннель...';
+  out.className = 'probe';
+  try {
+    const r = await fetch('/api/test', { method: 'POST' });
+    const d = await r.json();
+    out.textContent = d.success ? `${d.message} • ${d.latency_ms} мс` : d.message;
+    out.className = d.success ? 'probe' : 'probe fail';
+  } catch (e) {
+    out.textContent = 'Ошибка проверки: ' + e;
+    out.className = 'probe fail';
+  } finally {
+    pb.disabled = curStatus !== 'connected';
+  }
+}
+
+function copyProxy() {
+  const ep = '127.0.0.1:' + localPort;
+  navigator.clipboard?.writeText(ep);
+  const out = document.getElementById('probeOut');
+  out.textContent = 'Скопировано: ' + ep;
+  out.className = 'probe';
+}
+
+function toggleLogs() {
+  logsOpen = !logsOpen;
+  document.getElementById('logsBox').classList.toggle('open', logsOpen);
+  document.getElementById('logsToggle').textContent = logsOpen ? 'Логи ▴' : 'Логи ▾';
+  if (logsOpen) pollLogs();
+}
+
+function fmtBytes(b) {
+  if (b < 1024) return Math.round(b) + ' B/s';
+  if (b < 1048576) return (b/1024).toFixed(1) + ' KB/s';
+  return (b/1048576).toFixed(2) + ' MB/s';
+}
+function fmtUptime(s) {
+  const h = String(Math.floor(s/3600)).padStart(2,'0');
+  const m = String(Math.floor((s%3600)/60)).padStart(2,'0');
+  const sec = String(s%60).padStart(2,'0');
+  return `${h}:${m}:${sec}`;
+}
+
+async function pollState() {
+  try {
+    const r = await fetch('/api/state');
+    const s = await r.json();
+    curStatus = s.status;
+    document.getElementById('dot').className = 'dot ' + s.status;
+    document.getElementById('statusMsg').textContent = s.message;
+    document.getElementById('speed').textContent = `↓ ${fmtBytes(s.rx_bps || 0)}  ↑ ${fmtBytes(s.tx_bps || 0)}`;
+    document.getElementById('rtt').textContent = s.pong_rtt_ms != null ? `RTT: ${s.pong_rtt_ms.toFixed(1)} мс` : 'RTT: —';
+    document.getElementById('uptime').textContent = fmtUptime(s.uptime_sec || 0);
+    document.getElementById('rootWarn').style.display = s.is_root ? 'none' : 'block';
+    document.getElementById('logPath').textContent = s.log_file_path ? s.log_file_path.split('/').slice(-2).join('/') : '';
+    document.getElementById('logPath').title = s.log_file_path || '';
+
+    const btn = document.getElementById('mainBtn');
+    btn.classList.toggle('connected', s.status === 'connected');
+    btn.textContent = s.status === 'connected' ? 'Отключить' : (s.status === 'connecting' ? 'Подключение...' : 'Подключить');
+    document.getElementById('probeBtn').disabled = s.status !== 'connected';
+
+    if (!initialized && s.saved_uri) {
+      initialized = true;
+      document.getElementById('uriInput').value = s.saved_uri;
+      onUriInput(true);
+    } else if (!initialized) {
+      initialized = true;
+      if (!s.is_root) setMode('proxy');
+    }
+  } catch {}
+}
+
+async function pollLogs() {
+  if (!logsOpen) return;
+  try {
+    const r = await fetch('/api/logs');
+    const lines = await r.json();
+    const box = document.getElementById('logsBox');
+    box.textContent = lines.map(l => `[${l.timestamp.slice(11)}] [${l.source}] ${l.message}`).join('\n');
+    box.scrollTop = box.scrollHeight;
+  } catch {}
+}
+
+pollState();
+setInterval(() => { pollState(); if (logsOpen) pollLogs(); }, 1000);
+</script>
+</body>
+</html>
