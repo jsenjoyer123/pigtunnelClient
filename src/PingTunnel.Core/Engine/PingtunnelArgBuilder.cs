@@ -39,6 +39,9 @@ public static class PingtunnelArgBuilder
             if (!string.IsNullOrWhiteSpace(profile.IcmpListenAddress))
                 args.AddRange(["-icmp_l", profile.IcmpListenAddress.Trim()]);
 
+            if (profile.IcmpInterfaceIndex is > 0)
+                args.AddRange(["-icmp_if", profile.IcmpInterfaceIndex.Value.ToString()]);
+
             if (profile.TcpCompressBytes > 0)
                 args.AddRange(["-tcp_gz", profile.TcpCompressBytes.ToString()]);
         }

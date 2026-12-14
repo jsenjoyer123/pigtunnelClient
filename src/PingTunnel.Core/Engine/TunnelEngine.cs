@@ -125,16 +125,28 @@ public sealed partial class TunnelEngine : IAsyncDisposable
                     EmitLog("vpn", "WARN", $"Не удалось определить физический маршрут в Proxy-режиме: {ex.Message}");
                 }
 
-                // CRITICAL ON WINDOWS: Bind pingtunnel ICMP socket directly to the physical NIC's IPv4
-                // when another virtual TUN adapter (like Karing) is present, otherwise Windows routes
-                // 0.0.0.0 raw ICMP packets into the other TUN adapter instead of the real internet!
-                if (string.IsNullOrWhiteSpace(clone.IcmpListenAddress) &&
-                    physicalRoute?.LocalAddress is not null &&
-                    !IPAddress.IsLoopback(physicalRoute.LocalAddress) &&
-                    (bypassedVirtualTun || clone.Mode == TunnelMode.Vpn))
+                // CRITICAL ON WINDOWS: Pin pingtunnel's raw ICMP socket directly to the real physical NIC
+                // via -icmp_l <localIP> AND -icmp_if <ifIndex> (Win32 IP_UNICAST_IF).
+                // On Windows Weak Host Model, even binding -icmp_l alone is NOT enough when another VPN/TUN
+                // adapter (e.g. Karing TUN, WireGuard) or our own Wintun VPN has a lower-metric default route;
+                // IP_UNICAST_IF guarantees outbound ICMP always leaves through the physical NIC without looping!
+                if (physicalRoute is not null && !IPAddress.IsLoopback(physicalRoute.ServerIp))
                 {
-                    clone.IcmpListenAddress = physicalRoute.LocalAddress.ToString();
-                    EmitLog("engine", "INFO", $"Авто-привязка ICMP сокета к физическому IP: -icmp_l {clone.IcmpListenAddress}");
+                    if (string.IsNullOrWhiteSpace(clone.IcmpListenAddress) &&
+                        physicalRoute.LocalAddress is not null &&
+                        !IPAddress.IsLoopback(physicalRoute.LocalAddress))
+                    {
+                        clone.IcmpListenAddress = physicalRoute.LocalAddress.ToString();
+                    }
+
+                    if (clone.ProtocolVersion == ProtocolVersion.V2 &&
+                        !clone.IcmpInterfaceIndex.HasValue &&
+                        physicalRoute.InterfaceIndex > 0)
+                    {
+                        clone.IcmpInterfaceIndex = (int)physicalRoute.InterfaceIndex;
+                    }
+
+                    EmitLog("engine", "INFO", $"Авто-привязка ICMP к физическому адаптеру IF#{physicalRoute.InterfaceIndex} ({physicalRoute.InterfaceName}, IP={clone.IcmpListenAddress ?? "0.0.0.0"})");
                 }
 
                 if (bypassedVirtualTun && clone.Mode == TunnelMode.Vpn)

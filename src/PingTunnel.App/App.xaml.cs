@@ -281,6 +281,12 @@ public partial class App : System.Windows.Application
                 using var reader = new StreamReader(server, Encoding.UTF8);
                 var payload = await reader.ReadToEndAsync(ct).ConfigureAwait(false);
 
+                if (string.Equals(payload.Trim(), "__EXIT__", StringComparison.Ordinal))
+                {
+                    _ = Dispatcher.InvokeAsync(async () => await RequestShutdownAsync(0));
+                    break;
+                }
+
                 Dispatcher.Invoke(() =>
                 {
                     ShowAndActivateWindow();

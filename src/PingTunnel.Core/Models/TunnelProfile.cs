@@ -33,6 +33,8 @@ public sealed class TunnelProfile
     public int Mtu { get; set; } = 1380;
     public string TunAdapterName { get; set; } = "PingTunnelVPN";
     public string? IcmpListenAddress { get; set; }
+    [JsonIgnore]
+    public int? IcmpInterfaceIndex { get; set; }
     public int TcpCompressBytes { get; set; } = 0;
     public string? ExtraArgs { get; set; }
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
@@ -66,6 +68,7 @@ public sealed class TunnelProfile
         Mtu = Mtu,
         TunAdapterName = TunAdapterName,
         IcmpListenAddress = IcmpListenAddress,
+        IcmpInterfaceIndex = IcmpInterfaceIndex,
         TcpCompressBytes = TcpCompressBytes,
         ExtraArgs = ExtraArgs,
         CreatedAt = CreatedAt,

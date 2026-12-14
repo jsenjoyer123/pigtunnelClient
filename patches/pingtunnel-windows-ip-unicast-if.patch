@@ -1,0 +1,336 @@
+diff --git a/client.go b/client.go
+index dd4d479..b725146 100644
+--- a/client.go
++++ b/client.go
+@@ -4,7 +4,6 @@ import (
+ 	"github.com/esrrhs/gohome/common"
+ 	"github.com/esrrhs/gohome/loggo"
+ 	"github.com/esrrhs/gohome/network"
+-	"golang.org/x/net/icmp"
+ 	"google.golang.org/protobuf/proto"
+ 	"io"
+ 	"math"
+@@ -114,7 +113,7 @@ type Client struct {
+ 
+ 	icmpAddr string
+ 
+-	conn          *icmp.PacketConn
++	conn          net.PacketConn
+ 	listenConn    *net.UDPConn
+ 	tcplistenConn *net.TCPListener
+ 
+@@ -305,7 +304,7 @@ func (p *Client) Run() error {
+ 
+ 	recv := make(chan *Packet, 10000)
+ 	p.recvcontrol = make(chan int, 1)
+-	go recvICMP(&p.workResultLock, &p.exit, *p.conn, recv, p.cryptoConfig)
++	go recvICMP(&p.workResultLock, &p.exit, p.conn, recv, p.cryptoConfig)
+ 
+ 	go func() {
+ 		defer common.CrashLog()
+@@ -436,7 +435,7 @@ func (p *Client) AcceptTcpConn(conn *net.TCPConn, targetAddr string) {
+ 			f := e.Value.(*network.Frame)
+ 			mb, _ := clientConn.fm.MarshalFrame(f)
+ 			p.sequence++
+-			sendICMP(p.id, p.sequence, *p.conn, p.ipaddrServer, targetAddr, clientConn.id, (uint32)(MyMsg_DATA), mb,
++			sendICMP(p.id, p.sequence, p.conn, p.ipaddrServer, targetAddr, clientConn.id, (uint32)(MyMsg_DATA), mb,
+ 				SEND_PROTO, RECV_PROTO, p.key,
+ 				p.tcpmode, p.tcpmode_buffersize, p.tcpmode_maxwin, p.tcpmode_resend_timems, p.tcpmode_compress, p.tcpmode_stat,
+ 				p.timeout, p.cryptoConfig)
+@@ -539,7 +538,7 @@ mainLoop:
+ 					continue
+ 				}
+ 				p.sequence++
+-				sendICMP(p.id, p.sequence, *p.conn, p.ipaddrServer, targetAddr, clientConn.id, (uint32)(MyMsg_DATA), mb,
++				sendICMP(p.id, p.sequence, p.conn, p.ipaddrServer, targetAddr, clientConn.id, (uint32)(MyMsg_DATA), mb,
+ 					SEND_PROTO, RECV_PROTO, p.key,
+ 					p.tcpmode, 0, 0, 0, 0, 0,
+ 					0, p.cryptoConfig)
+@@ -628,7 +627,7 @@ mainLoop:
+ 			f := e.Value.(*network.Frame)
+ 			mb, _ := clientConn.fm.MarshalFrame(f)
+ 			p.sequence++
+-			sendICMP(p.id, p.sequence, *p.conn, p.ipaddrServer, targetAddr, clientConn.id, (uint32)(MyMsg_DATA), mb,
++			sendICMP(p.id, p.sequence, p.conn, p.ipaddrServer, targetAddr, clientConn.id, (uint32)(MyMsg_DATA), mb,
+ 				SEND_PROTO, RECV_PROTO, p.key,
+ 				p.tcpmode, 0, 0, 0, 0, 0,
+ 				0, p.cryptoConfig)
+@@ -706,7 +705,7 @@ func (p *Client) Accept() error {
+ 		}
+ 
+ 		clientConn.activeSendTime = now
+-		sendICMP(p.id, p.sequence, *p.conn, p.ipaddrServer, p.targetAddr, clientConn.id, (uint32)(MyMsg_DATA), bytes[:n],
++		sendICMP(p.id, p.sequence, p.conn, p.ipaddrServer, p.targetAddr, clientConn.id, (uint32)(MyMsg_DATA), bytes[:n],
+ 			SEND_PROTO, RECV_PROTO, p.key,
+ 			clientConn.tcpmode, 0, 0, 0, 0, 0,
+ 			p.timeout, p.cryptoConfig)
+@@ -864,7 +863,7 @@ func (p *Client) checkTimeoutConn() {
+ func (p *Client) ping() {
+ 	now := time.Now()
+ 	b, _ := now.MarshalBinary()
+-	sendICMP(p.id, p.sequence, *p.conn, p.ipaddrServer, "", "", (uint32)(MyMsg_PING), b,
++	sendICMP(p.id, p.sequence, p.conn, p.ipaddrServer, "", "", (uint32)(MyMsg_PING), b,
+ 		SEND_PROTO, RECV_PROTO, p.key,
+ 		0, 0, 0, 0, 0, 0,
+ 		0, p.cryptoConfig)
+@@ -1075,7 +1074,7 @@ func (p *Client) recvSock5UDP(relayConn *net.UDPConn, expectedIP net.IP, expecte
+ 
+ 		clientConn.activeSendTime = now
+ 
+-		sendICMP(p.id, p.sequence, *p.conn, p.ipaddrServer, targetAddr, clientConn.id, (uint32)(MyMsg_DATA), payload,
++		sendICMP(p.id, p.sequence, p.conn, p.ipaddrServer, targetAddr, clientConn.id, (uint32)(MyMsg_DATA), payload,
+ 			SEND_PROTO, RECV_PROTO, p.key,
+ 			0, 0, 0, 0, 0, 0,
+ 			p.timeout, p.cryptoConfig)
+@@ -1175,7 +1174,7 @@ func (p *Client) getClientConnById(uuid string) *ClientConn {
+ }
+ 
+ func (p *Client) remoteError(uuid string) {
+-	sendICMP(p.id, p.sequence, *p.conn, p.ipaddrServer, "", uuid, (uint32)(MyMsg_KICK), []byte{},
++	sendICMP(p.id, p.sequence, p.conn, p.ipaddrServer, "", uuid, (uint32)(MyMsg_KICK), []byte{},
+ 		SEND_PROTO, RECV_PROTO, p.key,
+ 		0, 0, 0, 0, 0, 0,
+ 		0, p.cryptoConfig)
+diff --git a/cmd/main.go b/cmd/main.go
+index 5759bc6..ffaba9a 100644
+--- a/cmd/main.go
++++ b/cmd/main.go
+@@ -142,6 +142,7 @@ func main() {
+ 	target := flag.String("t", "", "target addr")
+ 	server := flag.String("s", "", "server addr")
+ 	icmpListen := flag.String("icmp_l", "0.0.0.0", "listen address for ICMP traffic")
++	icmpIf := flag.Int("icmp_if", 0, "Windows IPv4 interface index for IP_UNICAST_IF (0 = OS default)")
+ 	timeout := flag.Int("timeout", 60, "conn timeout")
+ 	key := flag.Int("key", 0, "key")
+ 	encryption := flag.String("encrypt", "", "encryption mode: aes128, aes256, chacha20")
+@@ -170,6 +171,10 @@ func main() {
+ 
+ 	flag.Parse()
+ 
++	if *icmpIf > 0 {
++		pingtunnel.SetICMPInterfaceIndex(*icmpIf)
++	}
++
+ 	if *t != "client" && *t != "server" {
+ 		flag.Usage()
+ 		return
+diff --git a/icmp_listen_android.go b/icmp_listen_android.go
+index 47b3168..9b21641 100644
+--- a/icmp_listen_android.go
++++ b/icmp_listen_android.go
+@@ -2,9 +2,15 @@
+ 
+ package pingtunnel
+ 
+-import "golang.org/x/net/icmp"
++import (
++	"net"
+ 
+-func listenICMP(addr string) (*icmp.PacketConn, error) {
++	"golang.org/x/net/icmp"
++)
++
++func SetICMPInterfaceIndex(int) {}
++
++func listenICMP(addr string) (net.PacketConn, error) {
+ 	// Try unprivileged ICMP socket on Android.
+ 	if conn, err := icmp.ListenPacket("udp4", addr); err == nil {
+ 		setICMPDatagram(true)
+diff --git a/icmp_listen_other.go b/icmp_listen_other.go
+index d2d4e3e..0239023 100644
+--- a/icmp_listen_other.go
++++ b/icmp_listen_other.go
+@@ -1,10 +1,16 @@
+-//go:build !android
++//go:build !android && !windows
+ 
+ package pingtunnel
+ 
+-import "golang.org/x/net/icmp"
++import (
++	"net"
+ 
+-func listenICMP(addr string) (*icmp.PacketConn, error) {
++	"golang.org/x/net/icmp"
++)
++
++func SetICMPInterfaceIndex(int) {}
++
++func listenICMP(addr string) (net.PacketConn, error) {
+ 	setICMPDatagram(false)
+ 	return icmp.ListenPacket("ip4:icmp", addr)
+ }
+diff --git a/icmp_listen_windows.go b/icmp_listen_windows.go
+new file mode 100644
+index 0000000..6863b56
+--- /dev/null
++++ b/icmp_listen_windows.go
+@@ -0,0 +1,62 @@
++//go:build windows
++
++package pingtunnel
++
++import (
++	"encoding/binary"
++	"net"
++	"syscall"
++	"unsafe"
++
++	"github.com/esrrhs/gohome/loggo"
++	"golang.org/x/net/icmp"
++)
++
++const winIPUnicastIf = 31
++
++var icmpInterfaceIndex int
++
++// SetICMPInterfaceIndex pins Windows raw ICMP sockets to a specific physical
++// IPv4 interface index via IP_UNICAST_IF so traffic bypasses virtual TUN/VPN adapters.
++func SetICMPInterfaceIndex(ifIndex int) {
++	icmpInterfaceIndex = ifIndex
++}
++
++func listenICMP(addr string) (net.PacketConn, error) {
++	setICMPDatagram(false)
++	if icmpInterfaceIndex <= 0 {
++		return icmp.ListenPacket("ip4:icmp", addr)
++	}
++
++	ip := net.ParseIP(addr)
++	if ip == nil {
++		ip = net.IPv4zero
++	}
++	c, err := net.ListenIP("ip4:icmp", &net.IPAddr{IP: ip})
++	if err != nil {
++		return nil, err
++	}
++
++	raw, err := c.SyscallConn()
++	if err != nil {
++		c.Close()
++		return nil, err
++	}
++	var serr error
++	if cerr := raw.Control(func(fd uintptr) {
++		var b [4]byte
++		binary.BigEndian.PutUint32(b[:], uint32(icmpInterfaceIndex))
++		idx := *(*int)(unsafe.Pointer(&b[0]))
++		serr = syscall.SetsockoptInt(syscall.Handle(fd), syscall.IPPROTO_IP, winIPUnicastIf, idx)
++	}); cerr != nil {
++		c.Close()
++		return nil, cerr
++	}
++	if serr != nil {
++		c.Close()
++		return nil, serr
++	}
++
++	loggo.Info("ICMP socket bound to Windows interface index %d (IP_UNICAST_IF)", icmpInterfaceIndex)
++	return c, nil
++}
+diff --git a/pingtunnel.go b/pingtunnel.go
+index 0fd9e60..f6e6528 100644
+--- a/pingtunnel.go
++++ b/pingtunnel.go
+@@ -13,7 +13,7 @@ import (
+ 	"google.golang.org/protobuf/proto"
+ )
+ 
+-func sendICMP(id int, sequence int, conn icmp.PacketConn, server *net.IPAddr, target string,
++func sendICMP(id int, sequence int, conn net.PacketConn, server *net.IPAddr, target string,
+ 	connId string, msgType uint32, data []byte, sproto int, rproto int, key int,
+ 	tcpmode int, tcpmode_buffer_size int, tcpmode_maxwin int, tcpmode_resend_time int, tcpmode_compress int, tcpmode_stat int,
+ 	timeout int, cryptoConfig *CryptoConfig) {
+@@ -71,7 +71,7 @@ func sendICMP(id int, sequence int, conn icmp.PacketConn, server *net.IPAddr, ta
+ 	conn.WriteTo(bytes, icmpDstAddr(server))
+ }
+ 
+-func recvICMP(workResultLock *sync.WaitGroup, exit *bool, conn icmp.PacketConn, recv chan<- *Packet, cryptoConfig *CryptoConfig) {
++func recvICMP(workResultLock *sync.WaitGroup, exit *bool, conn net.PacketConn, recv chan<- *Packet, cryptoConfig *CryptoConfig) {
+ 
+ 	defer common.CrashLog()
+ 
+diff --git a/server.go b/server.go
+index 6bbc002..ba5b587 100644
+--- a/server.go
++++ b/server.go
+@@ -5,7 +5,6 @@ import (
+ 	"github.com/esrrhs/gohome/loggo"
+ 	"github.com/esrrhs/gohome/network"
+ 	"github.com/esrrhs/gohome/thread"
+-	"golang.org/x/net/icmp"
+ 	"google.golang.org/protobuf/proto"
+ 	"net"
+ 	"sync"
+@@ -49,7 +48,7 @@ type Server struct {
+ 
+ 	icmpAddr string
+ 
+-	conn *icmp.PacketConn
++	conn net.PacketConn
+ 
+ 	localConnMap sync.Map
+ 	connErrorMap sync.Map
+@@ -97,7 +96,7 @@ func (p *Server) Run() error {
+ 
+ 	recv := make(chan *Packet, 10000)
+ 	p.recvcontrol = make(chan int, 1)
+-	go recvICMP(&p.workResultLock, &p.exit, *p.conn, recv, p.cryptoConfig)
++	go recvICMP(&p.workResultLock, &p.exit, p.conn, recv, p.cryptoConfig)
+ 
+ 	go func() {
+ 		defer common.CrashLog()
+@@ -150,7 +149,7 @@ func (p *Server) processPacket(packet *Packet) {
+ 		t := time.Time{}
+ 		t.UnmarshalBinary(packet.my.Data)
+ 		loggo.Info("ping from %s %s %d %d %d", packet.src.String(), t.String(), packet.my.Rproto, packet.echoId, packet.echoSeq)
+-		sendICMP(packet.echoId, packet.echoSeq, *p.conn, packet.src, "", "", (uint32)(MyMsg_PING), packet.my.Data,
++		sendICMP(packet.echoId, packet.echoSeq, p.conn, packet.src, "", "", (uint32)(MyMsg_PING), packet.my.Data,
+ 			(int)(packet.my.Rproto), -1, p.key,
+ 			0, 0, 0, 0, 0, 0,
+ 			0, p.cryptoConfig)
+@@ -387,7 +386,7 @@ func (p *Server) RecvTCP(conn *ServerConn, id string, src *net.IPAddr) {
+ 		for e := sendlist.Front(); e != nil; e = e.Next() {
+ 			f := e.Value.(*network.Frame)
+ 			mb, _ := conn.fm.MarshalFrame(f)
+-			sendICMP(conn.echoId, conn.echoSeq, *p.conn, src, "", id, (uint32)(MyMsg_DATA), mb,
++			sendICMP(conn.echoId, conn.echoSeq, p.conn, src, "", id, (uint32)(MyMsg_DATA), mb,
+ 				conn.rproto, -1, p.key, 0,
+ 				0, 0, 0, 0, 0,
+ 				0, p.cryptoConfig)
+@@ -489,7 +488,7 @@ mainLoop:
+ 					loggo.Error("Error tcp Marshal %s %s %s", conn.id, conn.tcpaddrTarget.String(), err)
+ 					continue
+ 				}
+-				sendICMP(conn.echoId, conn.echoSeq, *p.conn, src, "", id, (uint32)(MyMsg_DATA), mb,
++				sendICMP(conn.echoId, conn.echoSeq, p.conn, src, "", id, (uint32)(MyMsg_DATA), mb,
+ 					conn.rproto, -1, p.key, 0,
+ 					0, 0, 0, 0, 0,
+ 					0, p.cryptoConfig)
+@@ -575,7 +574,7 @@ mainLoop:
+ 		for e := sendlist.Front(); e != nil; e = e.Next() {
+ 			f := e.Value.(*network.Frame)
+ 			mb, _ := conn.fm.MarshalFrame(f)
+-			sendICMP(conn.echoId, conn.echoSeq, *p.conn, src, "", id, (uint32)(MyMsg_DATA), mb,
++			sendICMP(conn.echoId, conn.echoSeq, p.conn, src, "", id, (uint32)(MyMsg_DATA), mb,
+ 				conn.rproto, -1, p.key, 0,
+ 				0, 0, 0, 0, 0,
+ 				0, p.cryptoConfig)
+@@ -661,7 +660,7 @@ func (p *Server) Recv(conn *ServerConn, id string, src *net.IPAddr) {
+ 			payload = parsedPayload
+ 		}
+ 
+-		sendICMP(conn.echoId, conn.echoSeq, *p.conn, src, targetAddr, id, (uint32)(MyMsg_DATA), payload,
++		sendICMP(conn.echoId, conn.echoSeq, p.conn, src, targetAddr, id, (uint32)(MyMsg_DATA), payload,
+ 			conn.rproto, -1, p.key, 0,
+ 			0, 0, 0, 0, 0,
+ 			0, p.cryptoConfig)
+@@ -774,7 +773,7 @@ func (p *Server) deleteServerConn(uuid string) {
+ }
+ 
+ func (p *Server) remoteError(echoId int, echoSeq int, uuid string, rprpto int, src *net.IPAddr) {
+-	sendICMP(echoId, echoSeq, *p.conn, src, "", uuid, (uint32)(MyMsg_KICK), []byte{},
++	sendICMP(echoId, echoSeq, p.conn, src, "", uuid, (uint32)(MyMsg_KICK), []byte{},
+ 		rprpto, -1, p.key,
+ 		0, 0, 0, 0, 0, 0, 0,
+ 		p.cryptoConfig)

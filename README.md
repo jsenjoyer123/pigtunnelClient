@@ -5,6 +5,8 @@
 ## Что исправлено по сравнению с другими Windows-клиентами
 
 - **Кириллические адаптеры Windows** (например, `Беспроводная сеть`): маршрутизация работает напрямую через Win32 IP Helper API (`iphlpapi.dll` `GetBestRoute2` / `CreateIpForwardEntry2` / `DeleteIpForwardEntry2`) по числовому `InterfaceIndex` — без багов с кодировкой `netsh`.
+- **Привязка ICMP-сокета к физическому интерфейсу (`IP_UNICAST_IF` / `-icmp_if`)**: пропатченное ядро `pingtunnel.exe` привязывает raw ICMP-сокет напрямую к физическому Wi-Fi/Ethernet-адаптеру через Win32 `IP_UNICAST_IF`, поэтому пакеты гарантированно обходят сторонние TUN/VPN-адаптеры (например, Karing, WireGuard, Radmin) и не попадают в петлю маршрутизации собственного Wintun VPN.
+- **Логирование в файл**: все события движка, маршрутизации, прокси, `pingtunnel` и `tun2socks` пишутся с авто-сбросом в `logs\client.log` (рядом с программой, кнопка **«Файл лога»** в окне).
 - **Защита от петли маршрутизации (Routing Loop)**: перед поднятием Wintun всегда добавляется явный bypass-маршрут `<IP_сервера>/32` через исходный физический шлюз, а трафик заворачивается через split-default (`0.0.0.0/1` + `128.0.0.0/1`), не ломая основной маршрут системы.
 - **DNS без зависаний и утечек**: на Wintun настраивается MTU `1380` (чтобы ICMP-пакеты не фрагментировались), DNS с `validate=no register=none`, приоритетная метрика `metric=1`, и автоматический сброс кэша `DnsFlushResolverCache`. Ядро `pingtunnel.exe` поддерживает **SOCKS5 UDP ASSOCIATE**, поэтому UDP DNS работает через туннель.
 - **Безопасное завершение и авто-восстановление**: дочерние процессы (`pingtunnel.exe`, `tun2socks.exe`) привязаны к Windows **Job Object** (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), а состояние маршрутов и системного прокси сохраняется в `%APPDATA%\PingTunnelClient\recovery.json` для отката даже после аварийного завершения.
@@ -28,7 +30,9 @@ dotnet run --project tests\PingTunnel.Core.Tests\PingTunnel.Core.Tests.csproj -c
 
 ## Ядровые бинарники (`bin/` -> `core/`)
 
-- `pingtunnel.exe` — PingTunnel v2 клиент (SOCKS5 TCP + UDP ASSOCIATE, `-key`, `-encrypt`, `-encrypt-key`)
+Крупные бинарники не хранятся в Git; перед сборкой поместите их в папку `bin/`:
+
+- `pingtunnel.exe` — PingTunnel v2 клиент из `itismoej/pingtunnel` с нашим патчем [`patches/pingtunnel-windows-ip-unicast-if.patch`](patches/pingtunnel-windows-ip-unicast-if.patch) (`-icmp_if` / Win32 `IP_UNICAST_IF`, SOCKS5 TCP + UDP ASSOCIATE, `-key`, `-encrypt`, `-encrypt-key`)
 - `pingtunnel-v3.exe` — PingTunnel v3.1 официальный клиент (`-password`, `-encrypt`, `-socks5`)
 - `tun2socks.exe` — `xjasonlyu/tun2socks` v2.6.0
 - `wintun.dll` — официальный подписанный драйвер WireGuard LLC Wintun 0.14.1 (amd64)

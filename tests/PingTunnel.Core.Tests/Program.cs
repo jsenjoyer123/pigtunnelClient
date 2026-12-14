@@ -97,6 +97,8 @@ await RunTest("Reject invalid URI schemes and missing keys", () =>
 await RunTest("PingtunnelArgBuilder v2, v3, and tun2socks args", () =>
 {
     var p2 = PingTunnelUriParser.Parse("pingtunnel://203.0.113.10? lport=1080&mode=vpn&key=123456");
+    p2.IcmpListenAddress = "192.0.2.50";
+    p2.IcmpInterfaceIndex = 23;
     var args2 = PingtunnelArgBuilder.BuildPingtunnelArgs(p2, 1081);
     var joined2 = string.Join(' ', args2);
     AssertTrue(joined2.Contains("-type client"), "v2 missing -type client");
@@ -104,6 +106,8 @@ await RunTest("PingtunnelArgBuilder v2, v3, and tun2socks args", () =>
     AssertTrue(joined2.Contains("-s 203.0.113.10"), "v2 missing -s");
     AssertTrue(joined2.Contains("-sock5 1"), "v2 missing -sock5 1");
     AssertTrue(joined2.Contains("-key 123456"), "v2 missing -key");
+    AssertTrue(joined2.Contains("-icmp_l 192.0.2.50"), "v2 missing -icmp_l");
+    AssertTrue(joined2.Contains("-icmp_if 23"), "v2 missing -icmp_if");
     AssertTrue(joined2.Contains("-nolog 1"), "v2 missing -nolog 1");
 
     var p3 = PingTunnelUriParser.Parse("pingtunnel://1.2.3.4?password=StrongPass99&encrypt=aes256");
