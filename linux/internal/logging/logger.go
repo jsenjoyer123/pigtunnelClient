@@ -3,6 +3,7 @@ package logging
 import (
 	"fmt"
 	"os"
+	"os/user"
 	"path/filepath"
 	"sync"
 	"time"
@@ -32,10 +33,20 @@ type Logger struct {
 }
 
 func DefaultLogPath() string {
-	if sudoUser := os.Getenv("SUDO_USER"); sudoUser != "" && os.Geteuid() == 0 {
-		home := filepath.Join("/home", sudoUser)
-		if info, err := os.Stat(home); err == nil && info.IsDir() {
-			return filepath.Join(home, ".local", "state", "pigtunnel", "client.log")
+	if os.Geteuid() == 0 {
+		if sudoUser := os.Getenv("SUDO_USER"); sudoUser != "" {
+			if u, err := user.Lookup(sudoUser); err == nil && u.HomeDir != "" {
+				return filepath.Join(u.HomeDir, ".local", "state", "pigtunnel", "client.log")
+			}
+			home := filepath.Join("/home", sudoUser)
+			if info, err := os.Stat(home); err == nil && info.IsDir() {
+				return filepath.Join(home, ".local", "state", "pigtunnel", "client.log")
+			}
+		}
+		if pkUID := os.Getenv("PKEXEC_UID"); pkUID != "" {
+			if u, err := user.LookupId(pkUID); err == nil && u.HomeDir != "" {
+				return filepath.Join(u.HomeDir, ".local", "state", "pigtunnel", "client.log")
+			}
 		}
 	}
 	if home, err := os.UserHomeDir(); err == nil && home != "" {

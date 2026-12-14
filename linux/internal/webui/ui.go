@@ -16,21 +16,27 @@ import (
 var indexHTML []byte
 
 type Server struct {
-	eng *engine.Engine
-	srv *http.Server
+	eng        *engine.Engine
+	srv        *http.Server
+	onShutdown func()
 }
 
 func New(eng *engine.Engine, addr string) *Server {
+	return NewWithShutdown(eng, addr, nil)
+}
+
+func NewWithShutdown(eng *engine.Engine, addr string, onShutdown func()) *Server {
 	if addr == "" {
 		addr = "127.0.0.1:19080"
 	}
-	s := &Server{eng: eng}
+	s := &Server{eng: eng, onShutdown: onShutdown}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", s.handleIndex)
 	mux.HandleFunc("/api/state", s.handleState)
 	mux.HandleFunc("/api/parse", s.handleParse)
 	mux.HandleFunc("/api/connect", s.handleConnect)
 	mux.HandleFunc("/api/disconnect", s.handleDisconnect)
+	mux.HandleFunc("/api/shutdown", s.handleShutdown)
 	mux.HandleFunc("/api/test", s.handleTest)
 	mux.HandleFunc("/api/logs", s.handleLogs)
 
@@ -136,6 +142,21 @@ func (s *Server) handleDisconnect(w http.ResponseWriter, r *http.Request) {
 	}
 	s.eng.Disconnect()
 	writeJSON(w, http.StatusOK, s.eng.Snapshot())
+}
+
+func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	s.eng.Disconnect()
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	if s.onShutdown != nil {
+		go func() {
+			time.Sleep(150 * time.Millisecond)
+			s.onShutdown()
+		}()
+	}
 }
 
 func (s *Server) handleTest(w http.ResponseWriter, r *http.Request) {

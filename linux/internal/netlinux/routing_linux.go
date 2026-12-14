@@ -17,6 +17,11 @@ import (
 	"github.com/jsenjoyer123/pigtunnelClient/linux/internal/store"
 )
 
+const (
+	tunIPCIDR = "198.18.0.1/15"
+	tunGW     = "198.18.0.1"
+)
+
 type Manager struct {
 	logFn func(string)
 }
@@ -123,62 +128,86 @@ func (m *Manager) WaitForTunDevice(ctx context.Context, tunName string, timeout 
 	return fmt.Errorf("TUN-интерфейс %s не появился за %s", tunName, timeout)
 }
 
-// ConfigureTunAndRoutes assigns IP/MTU/split-default routes and DNS to the TUN interface.
-func (m *Manager) ConfigureTunAndRoutes(tunName string, mtu int, dnsRaw string, rec *store.RecoveryState) error {
+// ConfigureTunAndRoutes assigns IP/MTU/routes, disables strict rp_filter (critical on Arch/Manjaro),
+// and sets up TCP-capable DNS (options use-vc / DNS-over-TLS) so DNS resolves reliably over PingTunnel.
+func (m *Manager) ConfigureTunAndRoutes(tunName string, mtu int, dnsRaw string, phys *PhysicalRouteInfo, rec *store.RecoveryState) error {
 	if mtu < 576 || mtu > 1500 {
 		mtu = 1380
 	}
+
+	// 1. Save & disable reverse-path filtering on all, physical NIC, and TUN.
+	// On Linux effective rp_filter = max(conf.all.rp_filter, conf.<dev>.rp_filter),
+	// so Arch/Manjaro's strict all.rp_filter=1 MUST be set to 0 while VPN is active!
+	if b, err := os.ReadFile("/proc/sys/net/ipv4/conf/all/rp_filter"); err == nil {
+		rec.OriginalAllRpFilter = strings.TrimSpace(string(b))
+	}
+	_ = os.WriteFile("/proc/sys/net/ipv4/conf/all/rp_filter", []byte("0\n"), 0o644)
+	if phys != nil && phys.Device != "" {
+		pPath := filepath.Join("/proc/sys/net/ipv4/conf", phys.Device, "rp_filter")
+		if b, err := os.ReadFile(pPath); err == nil {
+			rec.OriginalDevRpFilter = strings.TrimSpace(string(b))
+		}
+		_ = os.WriteFile(pPath, []byte("0\n"), 0o644)
+	}
+	_ = os.WriteFile(filepath.Join("/proc/sys/net/ipv4/conf", tunName, "rp_filter"), []byte("0\n"), 0o644)
+
+	// 2. Configure TUN IP/MTU/UP and split-default routes (leaves original default untouched as fallback)
 	cmds := [][]string{
-		{"ip", "addr", "replace", "198.18.0.2/24", "dev", tunName},
+		{"ip", "addr", "replace", tunIPCIDR, "dev", tunName},
 		{"ip", "link", "set", "dev", tunName, "mtu", strconv.Itoa(mtu), "up"},
-		{"ip", "-4", "route", "replace", "0.0.0.0/1", "dev", tunName, "metric", "5"},
-		{"ip", "-4", "route", "replace", "128.0.0.0/1", "dev", tunName, "metric", "5"},
+		{"ip", "-4", "route", "replace", "0.0.0.0/1", "dev", tunName, "metric", "1"},
+		{"ip", "-4", "route", "replace", "128.0.0.0/1", "dev", tunName, "metric", "1"},
 	}
 	for _, c := range cmds {
 		if out, err := exec.Command(c[0], c[1:]...).CombinedOutput(); err != nil {
 			return fmt.Errorf("%s: %w (%s)", strings.Join(c, " "), err, strings.TrimSpace(string(out)))
 		}
 	}
-	// Relax rp_filter on the TUN device (best-effort for Arch/Manjaro strict rp_filter defaults).
-	_ = os.WriteFile(filepath.Join("/proc/sys/net/ipv4/conf", tunName, "rp_filter"), []byte("2\n"), 0o644)
-	m.log(fmt.Sprintf("Настроен TUN %s: IP=198.18.0.2/24, MTU=%d, split-default 0.0.0.0/1 + 128.0.0.0/1.", tunName, mtu))
+	m.log(fmt.Sprintf("Настроен TUN %s: IP=%s, MTU=%d, rp_filter=0, split-default 0.0.0.0/1 + 128.0.0.0/1.", tunName, tunIPCIDR, mtu))
 
 	dnsList := ParseDNSServers(dnsRaw)
-	m.applyDNS(tunName, dnsList, rec)
+	m.applyDNS(tunName, dnsList, phys, rec)
 	return nil
 }
 
-func (m *Manager) applyDNS(tunName string, dnsList []string, rec *store.RecoveryState) {
-	// Prefer systemd-resolved (resolvectl) so we never clobber NetworkManager/resolv.conf.
+func (m *Manager) applyDNS(tunName string, dnsList []string, phys *PhysicalRouteInfo, rec *store.RecoveryState) {
+	// Prefer systemd-resolved (resolvectl) ONLY if systemd-resolved is actually active.
 	if _, err := exec.LookPath("resolvectl"); err == nil {
 		if err := exec.Command("resolvectl", "status").Run(); err == nil {
 			dnsArgs := append([]string{"dns", tunName}, dnsList...)
 			if err := exec.Command("resolvectl", dnsArgs...).Run(); err == nil {
+				_ = exec.Command("resolvectl", "dnsovertls", tunName, "yes").Run()
 				_ = exec.Command("resolvectl", "domain", tunName, "~.").Run()
+				_ = exec.Command("resolvectl", "default-route", tunName, "yes").Run()
+				if phys != nil && phys.Device != "" {
+					_ = exec.Command("resolvectl", "default-route", phys.Device, "no").Run()
+				}
 				_ = exec.Command("resolvectl", "flush-caches").Run()
 				rec.DNSMode = "resolvectl"
-				m.log(fmt.Sprintf("DNS настроен через systemd-resolved (resolvectl): %s.", strings.Join(dnsList, ", ")))
+				m.log(fmt.Sprintf("DNS настроен через systemd-resolved (DoT/TCP): %s.", strings.Join(dnsList, ", ")))
 				return
 			}
 		}
 	}
 
-	// Fallback: backup and update /etc/resolv.conf
+	// Fallback (Manjaro/Arch NetworkManager default): backup /etc/resolv.conf and enable
+	// `options use-vc` (TCP DNS!) because UDP port 53 over ICMP/SOCKS5 is frequently dropped.
 	if orig, err := os.ReadFile("/etc/resolv.conf"); err == nil {
 		rec.OriginalResolvConf = string(orig)
-		var sb strings.Builder
-		sb.WriteString("# Managed by PingTunnel Client\n")
-		for _, d := range dnsList {
-			sb.WriteString("nameserver " + d + "\n")
-		}
-		if err := os.WriteFile("/etc/resolv.conf", []byte(sb.String()), 0o644); err == nil {
-			rec.DNSMode = "resolvconf"
-			m.log(fmt.Sprintf("DNS записан в /etc/resolv.conf: %s.", strings.Join(dnsList, ", ")))
-		}
+	}
+	var sb strings.Builder
+	sb.WriteString("# Managed by PingTunnel Client\n")
+	for _, d := range dnsList {
+		sb.WriteString("nameserver " + d + "\n")
+	}
+	sb.WriteString("options use-vc timeout:3 attempts:2\n")
+	if err := os.WriteFile("/etc/resolv.conf", []byte(sb.String()), 0o644); err == nil {
+		rec.DNSMode = "resolvconf"
+		m.log(fmt.Sprintf("DNS записан в /etc/resolv.conf (TCP options use-vc): %s.", strings.Join(dnsList, ", ")))
 	}
 }
 
-// TearDown cleanly removes TUN split-default routes, server /32 bypass, DNS, and GNOME proxy.
+// TearDown cleanly removes TUN split-default routes, server /32 bypass, DNS, rp_filter, and GNOME proxy.
 func (m *Manager) TearDown(rec *store.RecoveryState) {
 	if rec == nil {
 		return
@@ -189,8 +218,12 @@ func (m *Manager) TearDown(rec *store.RecoveryState) {
 			_ = exec.Command("ip", "-4", "route", "del", "128.0.0.0/1", "dev", rec.TunDevice).Run()
 			if rec.DNSMode == "resolvectl" {
 				_ = exec.Command("resolvectl", "revert", rec.TunDevice).Run()
+				if rec.PhysicalDevice != "" {
+					_ = exec.Command("resolvectl", "revert", rec.PhysicalDevice).Run()
+				}
 				_ = exec.Command("resolvectl", "flush-caches").Run()
 			}
+			_ = exec.Command("ip", "link", "del", rec.TunDevice).Run()
 		}
 		if rec.DNSMode == "resolvconf" && rec.OriginalResolvConf != "" {
 			_ = os.WriteFile("/etc/resolv.conf", []byte(rec.OriginalResolvConf), 0o644)
@@ -205,7 +238,13 @@ func (m *Manager) TearDown(rec *store.RecoveryState) {
 			}
 			_ = exec.Command("ip", args...).Run()
 		}
-		m.log("Маршруты и DNS Linux восстановлены.")
+		if rec.OriginalAllRpFilter != "" {
+			_ = os.WriteFile("/proc/sys/net/ipv4/conf/all/rp_filter", []byte(rec.OriginalAllRpFilter+"\n"), 0o644)
+		}
+		if rec.OriginalDevRpFilter != "" && rec.PhysicalDevice != "" {
+			_ = os.WriteFile(filepath.Join("/proc/sys/net/ipv4/conf", rec.PhysicalDevice, "rp_filter"), []byte(rec.OriginalDevRpFilter+"\n"), 0o644)
+		}
+		m.log("Маршруты, rp_filter и DNS Linux восстановлены.")
 	}
 
 	if rec.SystemProxyApplied {

@@ -22,6 +22,14 @@ const appVersion = "1.0.0-linux"
 
 func main() {
 	if len(os.Args) < 2 {
+		// Launch native GUI if installed, otherwise print usage.
+		if guiPath, err := exec.LookPath("pigtunnel-gui"); err == nil && os.Getenv("DISPLAY")+os.Getenv("WAYLAND_DISPLAY") != "" {
+			cmd := exec.Command(guiPath)
+			cmd.Stdout = os.Stdout
+			cmd.Stderr = os.Stderr
+			_ = cmd.Run()
+			return
+		}
 		printUsage()
 		os.Exit(1)
 	}
@@ -36,7 +44,18 @@ func main() {
 	switch sub {
 	case "connect", "up", "run":
 		runConnect(os.Args[2:])
-	case "ui", "web", "gui":
+	case "gui":
+		if guiPath, err := exec.LookPath("pigtunnel-gui"); err == nil {
+			cmd := exec.Command(guiPath, os.Args[2:]...)
+			cmd.Stdout = os.Stdout
+			cmd.Stderr = os.Stderr
+			if err := cmd.Run(); err != nil {
+				os.Exit(1)
+			}
+			return
+		}
+		runUI(os.Args[2:])
+	case "ui", "web":
 		runUI(os.Args[2:])
 	case "recover", "cleanup":
 		runRecover()
@@ -75,6 +94,7 @@ func runConnect(args []string) {
 	modeOverride := fs.String("mode", "", "переопределить режим: vpn, proxy, system_proxy")
 	lportOverride := fs.Int("lport", 0, "переопределить локальный порт прокси")
 	coreDir := fs.String("core-dir", "", "папка с бинарниками pingtunnel и tun2socks")
+	apiAddr := fs.String("api", "", "локальный HTTP API управления (например 127.0.0.1:19080) для GUI")
 	runTest := fs.Bool("test", false, "сразу проверить внешний IP через туннель после подключения")
 	_ = fs.Parse(reorderFlagsFirst(args))
 
@@ -127,8 +147,23 @@ func runConnect(args []string) {
 
 	fmt.Printf("\nГотово! Лог-файл: %s\nНажмите Ctrl+C для отключения.\n\n", logger.Path())
 
+	doneCh := make(chan struct{})
+	var apiSrv *webui.Server
+	if *apiAddr != "" {
+		apiSrv = webui.NewWithShutdown(eng, *apiAddr, func() {
+			select {
+			case <-doneCh:
+			default:
+				close(doneCh)
+			}
+		})
+		go func() {
+			_ = apiSrv.ListenAndServe()
+		}()
+	}
+
 	if *runTest {
-		time.Sleep(1500 * time.Millisecond)
+		time.Sleep(1800 * time.Millisecond)
 		tctx, tcancel := context.WithTimeout(context.Background(), 8*time.Second)
 		res := eng.TestTunnel(tctx)
 		tcancel()
@@ -137,10 +172,18 @@ func runConnect(args []string) {
 
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	<-sigCh
+	select {
+	case <-sigCh:
+	case <-doneCh:
+	}
 
 	fmt.Println("\nОтключение и восстановление сети...")
 	eng.Disconnect()
+	if apiSrv != nil {
+		sctx, scancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = apiSrv.Shutdown(sctx)
+		scancel()
+	}
 }
 
 func runUI(args []string) {
@@ -198,9 +241,15 @@ func runRecover() {
 
 func openBrowserAsUser(url string) {
 	time.Sleep(300 * time.Millisecond)
-	if sudoUser := os.Getenv("SUDO_USER"); sudoUser != "" && os.Geteuid() == 0 {
-		// Preserve desktop session environment variables when dropping from sudo to desktop user.
-		cmd := exec.Command("sudo", "-u", sudoUser, "env",
+	targetUser := os.Getenv("SUDO_USER")
+	if targetUser == "" && os.Getenv("PKEXEC_UID") != "" {
+		if out, err := exec.Command("id", "-nu", os.Getenv("PKEXEC_UID")).Output(); err == nil {
+			targetUser = strings.TrimSpace(string(out))
+		}
+	}
+	if targetUser != "" && os.Geteuid() == 0 {
+		// Preserve desktop session environment variables when dropping from sudo/pkexec to desktop user.
+		cmd := exec.Command("sudo", "-u", targetUser, "env",
 			"DISPLAY="+envOr("DISPLAY", ":0"),
 			"WAYLAND_DISPLAY="+os.Getenv("WAYLAND_DISPLAY"),
 			"XDG_RUNTIME_DIR="+os.Getenv("XDG_RUNTIME_DIR"),

@@ -221,8 +221,10 @@ func (e *Engine) Connect(ctx context.Context, profile *uri.Profile) error {
 		}
 	}
 
-	// Auto-bind ICMP source IP to physical NIC when detected
-	if phys != nil && clone.IcmpListenAddress == "" && phys.LocalIP != "" {
+	// Note: On Linux, /32 bypass route + rp_filter=0 already pins server ICMP to phys.Device cleanly
+	// without forcing -icmp_l (which can break if IP changes). Only bind -icmp_l when explicitly specified
+	// in the URI OR when non-root Proxy mode needs to bypass a third-party virtual TUN adapter.
+	if phys != nil && clone.IcmpListenAddress == "" && phys.LocalIP != "" && !netlinux.IsRoot() && phys.BypassedVirtual {
 		ip := net.ParseIP(phys.ServerIP)
 		if ip == nil || !ip.IsLoopback() {
 			clone.IcmpListenAddress = phys.LocalIP
@@ -299,7 +301,7 @@ func (e *Engine) Connect(ctx context.Context, profile *uri.Profile) error {
 			return fail(err)
 		}
 		e.mu.Lock()
-		err = e.routing.ConfigureTunAndRoutes(clone.TunDevice, clone.MTU, clone.DNSServers, e.recovery)
+		err = e.routing.ConfigureTunAndRoutes(clone.TunDevice, clone.MTU, clone.DNSServers, phys, e.recovery)
 		_ = e.store.SaveRecovery(e.recovery)
 		e.mu.Unlock()
 		if err != nil {
@@ -328,7 +330,36 @@ func (e *Engine) Connect(ctx context.Context, profile *uri.Profile) error {
 
 	e.logger.Write("status", "INFO", "Connected: "+modeDesc)
 	go e.statsLoop(sessCtx)
+	go e.startupPongCheck(sessCtx)
 	return nil
+}
+
+func (e *Engine) startupPongCheck(ctx context.Context) {
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(3500 * time.Millisecond):
+	}
+	e.mu.Lock()
+	if e.status != StatusConnected {
+		e.mu.Unlock()
+		return
+	}
+	pong := e.lastPongMs
+	phys := e.physRoute
+	e.mu.Unlock()
+
+	if pong != nil {
+		e.logger.Write("engine", "INFO", fmt.Sprintf("Связь с PingTunnel сервером подтверждена (pong %.1f мс).", *pong))
+		return
+	}
+	e.logger.Write("engine", "WARN", "За 3.5 сек не получено ни одного pong от сервера (0 pong). Запускаю ICMP-диагностику...")
+	if phys != nil && phys.ServerIP != "" {
+		srvOK, srvDetail := netlinux.DirectICMPPing(ctx, phys.Device, phys.ServerIP)
+		ctrlOK, ctrlDetail := netlinux.DirectICMPPing(ctx, phys.Device, "1.1.1.1")
+		e.logger.Write("engine", "WARN", fmt.Sprintf("ICMP-диагностика (%s): сервер %s -> %v (%s); 1.1.1.1 -> %v (%s)",
+			phys.Device, phys.ServerIP, srvOK, srvDetail, ctrlOK, ctrlDetail))
+	}
 }
 
 func (e *Engine) Disconnect() {

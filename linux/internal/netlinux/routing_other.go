@@ -45,7 +45,7 @@ func (m *Manager) WaitForTunDevice(ctx context.Context, tunName string, timeout 
 	return errors.New("Linux routing manager requires GOOS=linux")
 }
 
-func (m *Manager) ConfigureTunAndRoutes(tunName string, mtu int, dnsRaw string, rec *store.RecoveryState) error {
+func (m *Manager) ConfigureTunAndRoutes(tunName string, mtu int, dnsRaw string, phys *PhysicalRouteInfo, rec *store.RecoveryState) error {
 	return errors.New("Linux routing manager requires GOOS=linux")
 }
 

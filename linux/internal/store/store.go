@@ -3,6 +3,7 @@ package store
 import (
 	"encoding/json"
 	"os"
+	"os/user"
 	"path/filepath"
 
 	"github.com/jsenjoyer123/pigtunnelClient/linux/internal/uri"
@@ -16,6 +17,8 @@ type RecoveryState struct {
 	PhysicalDevice      string `json:"physical_device,omitempty"`
 	PhysicalGateway     string `json:"physical_gateway,omitempty"`
 	TunDevice           string `json:"tun_device,omitempty"`
+	OriginalAllRpFilter string `json:"original_all_rp_filter,omitempty"`
+	OriginalDevRpFilter string `json:"original_dev_rp_filter,omitempty"`
 	DNSMode             string `json:"dns_mode,omitempty"` // "resolvectl" or "resolvconf"
 	OriginalResolvConf  string `json:"original_resolv_conf,omitempty"`
 	SystemProxyApplied  bool   `json:"system_proxy_applied"`
@@ -26,13 +29,32 @@ type Store struct {
 	Dir string
 }
 
-func DefaultDir() string {
-	// Preserve real user's config dir when launched via sudo/pkexec.
-	if sudoUser := os.Getenv("SUDO_USER"); sudoUser != "" && os.Geteuid() == 0 {
-		home := filepath.Join("/home", sudoUser)
-		if info, err := os.Stat(home); err == nil && info.IsDir() {
-			return filepath.Join(home, ".config", "pigtunnel")
+func resolveDesktopHome() string {
+	if os.Geteuid() == 0 {
+		if sudoUser := os.Getenv("SUDO_USER"); sudoUser != "" {
+			if u, err := user.Lookup(sudoUser); err == nil && u.HomeDir != "" {
+				return u.HomeDir
+			}
+			home := filepath.Join("/home", sudoUser)
+			if info, err := os.Stat(home); err == nil && info.IsDir() {
+				return home
+			}
 		}
+		if pkUID := os.Getenv("PKEXEC_UID"); pkUID != "" {
+			if u, err := user.LookupId(pkUID); err == nil && u.HomeDir != "" {
+				return u.HomeDir
+			}
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return home
+	}
+	return ""
+}
+
+func DefaultDir() string {
+	if home := resolveDesktopHome(); home != "" && os.Geteuid() == 0 {
+		return filepath.Join(home, ".config", "pigtunnel")
 	}
 	if cfg, err := os.UserConfigDir(); err == nil && cfg != "" {
 		return filepath.Join(cfg, "pigtunnel")
