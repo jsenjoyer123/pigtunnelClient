@@ -1,0 +1,24 @@
+# .NET build outputs
+src/**/bin/
+src/**/obj/
+tests/**/bin/
+tests/**/obj/
+dist/
+
+# Logs & local shortcuts
+logs/
+*.log
+*.lnk
+
+# Bundled large runtime binaries (placed locally in bin/ before build/publish)
+/bin/*.exe
+/bin/*.dll
+
+# IDE & OS
+.vs/
+.vscode/
+*.user
+*.suo
+*.pdb
+Thumbs.db
+Desktop.ini

@@ -1,0 +1,40 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <AssemblyName>PingTunnelClient</AssemblyName>
+    <RootNamespace>PingTunnel.App</RootNamespace>
+    <Product>PingTunnel Client for Windows</Product>
+    <Version>1.0.0</Version>
+    <EnableDefaultApplicationDefinition>false</EnableDefaultApplicationDefinition>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\PingTunnel.Core\PingTunnel.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="..\..\bin\pingtunnel.exe" Condition="Exists('..\..\bin\pingtunnel.exe')">
+      <Link>core\pingtunnel.exe</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="..\..\bin\pingtunnel-v3.exe" Condition="Exists('..\..\bin\pingtunnel-v3.exe')">
+      <Link>core\pingtunnel-v3.exe</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="..\..\bin\tun2socks.exe" Condition="Exists('..\..\bin\tun2socks.exe')">
+      <Link>core\tun2socks.exe</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="..\..\bin\wintun.dll" Condition="Exists('..\..\bin\wintun.dll')">
+      <Link>core\wintun.dll</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+  </ItemGroup>
+</Project>
