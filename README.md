@@ -1,8 +1,26 @@
-# PingTunnel Client for Windows
+# PingTunnel Client (Windows + Linux)
 
-Нативный клиент для **PingTunnel** под Windows 10/11 (WPF, .NET 10) с полноценной поддержкой режима **VPN (Wintun TUN)**, локального смешанного **SOCKS5 + HTTP прокси** и **системного прокси Windows**.
+Нативный клиент для **PingTunnel** под **Windows 10/11** (WPF, .NET 10, Wintun VPN + Mixed SOCKS5/HTTP Proxy) и **Linux** (Go, TUN VPN + Mixed SOCKS5/HTTP Proxy + встроенный минимальный Web UI, см. [`linux/README.md`](linux/README.md)).
 
-## Что исправлено по сравнению с другими Windows-клиентами
+## Быстрый старт на Linux (Manjaro / Arch / Ubuntu / Fedora)
+
+```bash
+git clone https://github.com/jsenjoyer123/pigtunnelClient.git
+cd pigtunnelClient/linux
+chmod +x scripts/install.sh
+./scripts/install.sh
+
+# Web UI (VPN + Прокси):
+sudo pigtunnel-linux ui
+# Или сразу из терминала с проверкой IP:
+sudo pigtunnel-linux connect "pingtunnel://203.0.113.10?lport=1080&mode=vpn&key=123456" --test
+```
+
+Подробности для Linux: [`linux/README.md`](linux/README.md).
+
+---
+
+## Windows-клиент: что исправлено по сравнению с другими клиентами
 
 - **Кириллические адаптеры Windows** (например, `Беспроводная сеть`): маршрутизация работает напрямую через Win32 IP Helper API (`iphlpapi.dll` `GetBestRoute2` / `CreateIpForwardEntry2` / `DeleteIpForwardEntry2`) по числовому `InterfaceIndex` — без багов с кодировкой `netsh`.
 - **Привязка ICMP-сокета к физическому интерфейсу (`IP_UNICAST_IF` / `-icmp_if`)**: пропатченное ядро `pingtunnel.exe` привязывает raw ICMP-сокет напрямую к физическому Wi-Fi/Ethernet-адаптеру через Win32 `IP_UNICAST_IF`, поэтому пакеты гарантированно обходят сторонние TUN/VPN-адаптеры (например, Karing, WireGuard, Radmin) и не попадают в петлю маршрутизации собственного Wintun VPN.
