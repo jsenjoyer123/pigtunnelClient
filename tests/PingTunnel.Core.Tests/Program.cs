@@ -358,5 +358,16 @@ await RunTest("TunnelProbe hard timeout aborts blackhole socket cleanly", async 
     AssertTrue(sw.ElapsedMilliseconds < 3500, $"Hard timeout took too long: {sw.ElapsedMilliseconds}ms");
 });
 
+// 12. Direct physical-source ICMP diagnostics (IcmpSendEcho2Ex bypassing virtual TUN)
+await RunTest("IcmpDiagnostics direct physical source ping to 1.1.1.1", async () =>
+{
+    var mgr = new WindowsRoutingManager(_ => { });
+    var route = mgr.GetBestPhysicalRoute(IPAddress.Parse("1.1.1.1"));
+    AssertTrue(route.LocalAddress is not null, "Physical route LocalAddress null");
+    var res = await IcmpDiagnostics.PingFromSourceAsync(route.LocalAddress!, IPAddress.Parse("1.1.1.1"), timeoutMs: 2500);
+    Console.WriteLine($"       -> IcmpDiagnostics {route.LocalAddress} -> 1.1.1.1: reachable={res.Reachable}, detail={res.Detail}");
+    AssertTrue(res.Reachable, $"Expected 1.1.1.1 reachable from physical NIC {route.LocalAddress}, got: {res.Detail}");
+});
+
 Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
 return failed == 0 ? 0 : 1;

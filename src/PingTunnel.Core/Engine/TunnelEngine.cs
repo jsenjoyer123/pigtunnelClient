@@ -27,6 +27,7 @@ public sealed partial class TunnelEngine : IAsyncDisposable
     private Task? _statsLoop;
 
     private TunnelProfile? _activeProfile;
+    private PhysicalRouteInfo? _lastPhysicalRoute;
     private RecoveryState _recovery = new();
     private ConnectionStatus _status = ConnectionStatus.Disconnected;
     private DateTimeOffset? _connectedAt;
@@ -119,6 +120,7 @@ public sealed partial class TunnelEngine : IAsyncDisposable
                 {
                     var serverIp = await _routing.ResolveServerIpv4Async(clone.ServerHost, ct).ConfigureAwait(false);
                     physicalRoute = _routing.GetBestPhysicalRoute(serverIp, clone.TunAdapterName, out bypassedVirtualTun, out virtualAdapterName);
+                    _lastPhysicalRoute = physicalRoute;
                 }
                 catch (Exception ex) when (clone.Mode != TunnelMode.Vpn)
                 {
@@ -258,6 +260,28 @@ public sealed partial class TunnelEngine : IAsyncDisposable
             hasServerPong: _lastPongRttMs.HasValue,
             serverHost: profile.ServerHost,
             timeoutSeconds: 5).ConfigureAwait(false);
+
+        if (!result.Success && !_lastPongRttMs.HasValue && _lastPhysicalRoute?.LocalAddress is { } srcIp && !IPAddress.IsLoopback(_lastPhysicalRoute.ServerIp))
+        {
+            var srvPingTask = IcmpDiagnostics.PingFromSourceAsync(srcIp, _lastPhysicalRoute.ServerIp, 1500, linked.Token);
+            var ctrlPingTask = IcmpDiagnostics.PingFromSourceAsync(srcIp, IPAddress.Parse("1.1.1.1"), 1500, linked.Token);
+            await Task.WhenAll(srvPingTask, ctrlPingTask).ConfigureAwait(false);
+            var srvPing = srvPingTask.Result;
+            var ctrlPing = ctrlPingTask.Result;
+
+            EmitLog("probe", "INFO", $"ICMP-диагностика с IF#{_lastPhysicalRoute.InterfaceIndex} ({srcIp}): сервер {_lastPhysicalRoute.ServerIp} -> {srvPing.Detail}; контроль 1.1.1.1 -> {ctrlPing.Detail}");
+
+            var diagHint = (ctrlPing.Reachable, srvPing.Reachable) switch
+            {
+                (true, false) => $"Физический канал ({_lastPhysicalRoute.InterfaceName}) работает (1.1.1.1: {ctrlPing.RoundTripMs} мс), но {_lastPhysicalRoute.ServerIp} не отвечает даже на ICMP ({srvPing.Detail}). Проверьте доступность сервера с текущей сети/оператора.",
+                (true, true) => $"Сервер {_lastPhysicalRoute.ServerIp} пингуется ({srvPing.RoundTripMs} мс), но pingtunnel получил 0 pong. Проверьте key/шифрование или запущен ли pingtunnel -type server.",
+                (false, false) => $"ICMP не проходит на адаптере {_lastPhysicalRoute.InterfaceName} (1.1.1.1: {ctrlPing.Detail}). Проверьте файрвол/провайдера.",
+                _ => result.Message
+            };
+
+            result = result with { Message = diagHint };
+        }
+
         EmitLog("probe", result.Success ? "INFO" : "WARN", result.Message);
         return result;
     }
@@ -294,6 +318,7 @@ public sealed partial class TunnelEngine : IAsyncDisposable
         _sessionCts?.Dispose();
         _sessionCts = null;
         _activeProfile = null;
+        _lastPhysicalRoute = null;
         _connectedAt = null;
         _lastPongRttMs = null;
         _pingtunnelConnections = 0;
