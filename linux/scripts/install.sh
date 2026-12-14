@@ -96,6 +96,10 @@ else
     ${SUDO} setcap cap_net_raw+ep /usr/local/lib/pigtunnel/core/pingtunnel || true
   fi
 
+  if [[ -f "${LINUX_DIR}/packaging/pigtunnel-linux.desktop" ]]; then
+    ${SUDO} install -Dm644 "${LINUX_DIR}/packaging/pigtunnel-linux.desktop" /usr/share/applications/pigtunnel-linux.desktop || true
+  fi
+
   echo ""
   echo "Done! Installed to /usr/local/bin/pigtunnel-linux and /usr/local/lib/pigtunnel/core/"
   echo ""

@@ -22,6 +22,13 @@ chmod +x scripts/install.sh
 ./scripts/install.sh
 ```
 
+Либо собрать нативный пакет Manjaro / Arch через `PKGBUILD`:
+
+```bash
+cd pigtunnelClient/linux/packaging/arch
+makepkg -si
+```
+
 > Для установки без `sudo` (в `~/.local/bin` и `~/.local/share/pigtunnel/core`): `./scripts/install.sh --user`.
 
 ## Запуск

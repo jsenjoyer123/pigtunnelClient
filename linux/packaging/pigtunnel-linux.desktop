@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=PingTunnel Client
+Comment=PingTunnel VPN & Mixed SOCKS5/HTTP Proxy Client
+Exec=sh -c 'if command -v pkexec >/dev/null 2>&1; then pkexec env DISPLAY="$DISPLAY" WAYLAND_DISPLAY="$WAYLAND_DISPLAY" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" /usr/local/bin/pigtunnel-linux ui; else /usr/local/bin/pigtunnel-linux ui; fi'
+Icon=network-vpn
+Terminal=false
+Categories=Network;
+Keywords=vpn;proxy;pingtunnel;icmp;

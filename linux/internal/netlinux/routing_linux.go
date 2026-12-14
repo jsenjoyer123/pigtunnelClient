@@ -139,6 +139,8 @@ func (m *Manager) ConfigureTunAndRoutes(tunName string, mtu int, dnsRaw string, 
 			return fmt.Errorf("%s: %w (%s)", strings.Join(c, " "), err, strings.TrimSpace(string(out)))
 		}
 	}
+	// Relax rp_filter on the TUN device (best-effort for Arch/Manjaro strict rp_filter defaults).
+	_ = os.WriteFile(filepath.Join("/proc/sys/net/ipv4/conf", tunName, "rp_filter"), []byte("2\n"), 0o644)
 	m.log(fmt.Sprintf("Настроен TUN %s: IP=198.18.0.2/24, MTU=%d, split-default 0.0.0.0/1 + 128.0.0.0/1.", tunName, mtu))
 
 	dnsList := ParseDNSServers(dnsRaw)
