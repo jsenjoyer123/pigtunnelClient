@@ -574,7 +574,7 @@ public sealed partial class TunnelEngine : IAsyncDisposable
         return (ctrlPing.Reachable, srvPing.Reachable) switch
         {
             (true, false) => $"Физический канал ({physRoute.InterfaceName}) работает (1.1.1.1: {ctrlPing.RoundTripMs} мс), но {physRoute.ServerIp} не отвечает даже на ICMP ({srvPing.Detail}). Проверьте доступность сервера с текущей сети/оператора.",
-            (true, true) => $"Сервер {physRoute.ServerIp} пингуется ({srvPing.RoundTripMs} мс), но pingtunnel получил 0 pong. Проверьте key/шифрование или запущен ли pingtunnel -type server (и sysctl net.ipv4.icmp_echo_ignore_all=1).",
+            (true, true) => $"Сервер {physRoute.ServerIp} пингуется ({srvPing.RoundTripMs} мс), но pingtunnel получил 0 pong. Проверьте: правило Windows Firewall на входящий ICMPv4 Type 0 (запуск от Администратора), key/шифрование или запущен ли pingtunnel -type server.",
             (false, false) => $"ICMP не проходит на адаптере {physRoute.InterfaceName} (1.1.1.1: {ctrlPing.Detail}). Проверьте файрвол/провайдера.",
             _ => null
         };

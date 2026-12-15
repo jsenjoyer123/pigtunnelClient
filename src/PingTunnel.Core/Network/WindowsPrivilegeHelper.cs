@@ -43,17 +43,28 @@ public static class WindowsPrivilegeHelper
         if (!IsAdministrator() || !File.Exists(pingtunnelExePath)) return;
         const string inRuleName = "PingTunnel Client ICMP In";
         const string outRuleName = "PingTunnel Client ICMP Out";
+        const string icmpReplyRuleName = "PingTunnel Client ICMPv4 Echo Reply In";
 
         await RunNetshSilentAsync($"advfirewall firewall delete rule name=\"{inRuleName}\"").ConfigureAwait(false);
         await RunNetshSilentAsync($"advfirewall firewall delete rule name=\"{outRuleName}\"").ConfigureAwait(false);
+        await RunNetshSilentAsync($"advfirewall firewall delete rule name=\"{icmpReplyRuleName}\"").ConfigureAwait(false);
 
+        // CRITICAL ON WINDOWS: WFP stateful ICMP inspection only passes 1 Echo Reply per Echo Request
+        // and cannot match unsolicited/duplicate raw ICMP Type 0 replies against a program-only rule.
+        // Without a protocol-level icmpv4:0,any inbound allow rule, Windows Defender Firewall silently
+        // drops pingtunnel pongs (especially if the remote server has icmp_echo_ignore_all=0) and
+        // multi-packet download bursts.
+        var rReply = await RunNetshSilentAsync(
+            $"advfirewall firewall add rule name=\"{icmpReplyRuleName}\" dir=in action=allow protocol=icmpv4:0,any enable=yes profile=any").ConfigureAwait(false);
         var r1 = await RunNetshSilentAsync(
             $"advfirewall firewall add rule name=\"{inRuleName}\" dir=in action=allow program=\"{pingtunnelExePath}\" enable=yes profile=any").ConfigureAwait(false);
         var r2 = await RunNetshSilentAsync(
             $"advfirewall firewall add rule name=\"{outRuleName}\" dir=out action=allow program=\"{pingtunnelExePath}\" enable=yes profile=any").ConfigureAwait(false);
 
-        if (r1 == 0 && r2 == 0)
-            log?.Invoke("Правила Windows Firewall для pingtunnel.exe настроены.");
+        if (rReply == 0 && r1 == 0 && r2 == 0)
+            log?.Invoke("Правила Windows Firewall настроены (включая входящий ICMPv4 Echo Reply Type 0).");
+        else
+            log?.Invoke($"Предупреждение Windows Firewall: icmpReply={rReply}, appIn={r1}, appOut={r2}.");
     }
 
     private static async Task<int> RunNetshSilentAsync(string arguments)
