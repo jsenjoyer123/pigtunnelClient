@@ -23,8 +23,10 @@ public sealed partial class TunnelEngine : IAsyncDisposable
     private ManagedProcess? _pingtunnel;
     private ManagedProcess? _tun2socks;
     private MixedProxyServer? _mixedProxy;
+    private DnsTcpForwarder? _dnsForwarder;
     private CancellationTokenSource? _sessionCts;
     private Task? _statsLoop;
+    private Task? _pongMonitorTask;
 
     private TunnelProfile? _activeProfile;
     private PhysicalRouteInfo? _lastPhysicalRoute;
@@ -32,6 +34,8 @@ public sealed partial class TunnelEngine : IAsyncDisposable
     private ConnectionStatus _status = ConnectionStatus.Disconnected;
     private DateTimeOffset? _connectedAt;
     private double? _lastPongRttMs;
+    private int _loggedFirstPong;
+    private int _emittedNoPongWarning;
     private int _pingtunnelConnections;
     private int _showNetCounter;
     private long _lastRxSample;
@@ -54,6 +58,7 @@ public sealed partial class TunnelEngine : IAsyncDisposable
     public event Action<ConnectionStatus, string>? StatusChanged;
     public event Action<LogEntry>? LogAdded;
     public event Action<TrafficStats>? StatsUpdated;
+    public event Action<string?>? DiagnosticChanged;
 
     public async Task RecoverIfNeededAsync()
     {
@@ -104,6 +109,8 @@ public sealed partial class TunnelEngine : IAsyncDisposable
             var ct = _sessionCts.Token;
             _recovery = new RecoveryState();
             _lastPongRttMs = null;
+            _loggedFirstPong = 0;
+            _emittedNoPongWarning = 0;
             _pingtunnelConnections = 0;
             _showNetCounter = 0;
 
@@ -192,6 +199,20 @@ public sealed partial class TunnelEngine : IAsyncDisposable
                 }
                 else if (clone.Mode == TunnelMode.Vpn && physicalRoute is not null)
                 {
+                    var effectiveDnsCsv = clone.DnsServers;
+                    var upstreamDns = WindowsRoutingManager.ParseDnsServers(clone.DnsServers);
+                    var dnsForwarder = new DnsTcpForwarder(backendPort, upstreamDns, log: msg => EmitLog("dns", "INFO", msg));
+                    if (dnsForwarder.TryStart(out var dnsErr) && dnsForwarder.ListenAddress is not null)
+                    {
+                        _dnsForwarder = dnsForwarder;
+                        effectiveDnsCsv = dnsForwarder.ListenAddress.ToString();
+                    }
+                    else
+                    {
+                        await dnsForwarder.DisposeAsync().ConfigureAwait(false);
+                        EmitLog("dns", "WARN", $"Не удалось запустить локальный TCP-DNS ({dnsErr}); используются прямые DNS: {clone.DnsServers}");
+                    }
+
                     var t2sExe = Path.Combine(_coreBinariesDir, "tun2socks.exe");
                     var t2sArgs = PingtunnelArgBuilder.BuildTun2SocksArgs(clone.TunAdapterName, backendPort, clone.Mtu, logLevel: "info");
                     EmitLog("engine", "INFO", $"Запуск tun2socks: {string.Join(' ', t2sArgs)}");
@@ -205,7 +226,7 @@ public sealed partial class TunnelEngine : IAsyncDisposable
                     _store.SaveRecoveryState(_recovery);
 
                     await _routing.ConfigureTunAdapterAndRoutesAsync(
-                        clone.TunAdapterName, tunIfIndex, clone.Mtu, clone.DnsServers, settings.BlockIpv6InVpnMode, ct).ConfigureAwait(false);
+                        clone.TunAdapterName, tunIfIndex, clone.Mtu, effectiveDnsCsv, settings.BlockIpv6InVpnMode, ct).ConfigureAwait(false);
                 }
 
                 _activeProfile = clone;
@@ -223,6 +244,7 @@ public sealed partial class TunnelEngine : IAsyncDisposable
 
                 SetStatus(ConnectionStatus.Connected, $"Подключено • {modeDesc}");
                 _statsLoop = StatsLoopAsync(ct);
+                _pongMonitorTask = StartupPongMonitorAsync(clone, physicalRoute, ct);
             }
             catch (Exception ex)
             {
@@ -261,25 +283,11 @@ public sealed partial class TunnelEngine : IAsyncDisposable
             serverHost: profile.ServerHost,
             timeoutSeconds: 5).ConfigureAwait(false);
 
-        if (!result.Success && !_lastPongRttMs.HasValue && _lastPhysicalRoute?.LocalAddress is { } srcIp && !IPAddress.IsLoopback(_lastPhysicalRoute.ServerIp))
+        if (!result.Success && !_lastPongRttMs.HasValue && _lastPhysicalRoute is { } physRoute)
         {
-            var srvPingTask = IcmpDiagnostics.PingFromSourceAsync(srcIp, _lastPhysicalRoute.ServerIp, 1500, linked.Token);
-            var ctrlPingTask = IcmpDiagnostics.PingFromSourceAsync(srcIp, IPAddress.Parse("1.1.1.1"), 1500, linked.Token);
-            await Task.WhenAll(srvPingTask, ctrlPingTask).ConfigureAwait(false);
-            var srvPing = srvPingTask.Result;
-            var ctrlPing = ctrlPingTask.Result;
-
-            EmitLog("probe", "INFO", $"ICMP-диагностика с IF#{_lastPhysicalRoute.InterfaceIndex} ({srcIp}): сервер {_lastPhysicalRoute.ServerIp} -> {srvPing.Detail}; контроль 1.1.1.1 -> {ctrlPing.Detail}");
-
-            var diagHint = (ctrlPing.Reachable, srvPing.Reachable) switch
-            {
-                (true, false) => $"Физический канал ({_lastPhysicalRoute.InterfaceName}) работает (1.1.1.1: {ctrlPing.RoundTripMs} мс), но {_lastPhysicalRoute.ServerIp} не отвечает даже на ICMP ({srvPing.Detail}). Проверьте доступность сервера с текущей сети/оператора.",
-                (true, true) => $"Сервер {_lastPhysicalRoute.ServerIp} пингуется ({srvPing.RoundTripMs} мс), но pingtunnel получил 0 pong. Проверьте key/шифрование или запущен ли pingtunnel -type server.",
-                (false, false) => $"ICMP не проходит на адаптере {_lastPhysicalRoute.InterfaceName} (1.1.1.1: {ctrlPing.Detail}). Проверьте файрвол/провайдера.",
-                _ => result.Message
-            };
-
-            result = result with { Message = diagHint };
+            var diagHint = await RunIcmpDiagnosticSummaryAsync(physRoute, linked.Token).ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(diagHint))
+                result = result with { Message = diagHint };
         }
 
         EmitLog("probe", result.Success ? "INFO" : "WARN", result.Message);
@@ -295,10 +303,21 @@ public sealed partial class TunnelEngine : IAsyncDisposable
 
     private async Task DisconnectInternalAsync(bool emitDisconnected = true)
     {
+        var wasDisconnected = _status == ConnectionStatus.Disconnected
+            && _pingtunnel is null
+            && _tun2socks is null
+            && _mixedProxy is null
+            && _dnsForwarder is null;
+
         if (_status != ConnectionStatus.Disconnected && emitDisconnected)
             SetStatus(ConnectionStatus.Disconnecting, "Отключение...");
 
         try { _sessionCts?.Cancel(); } catch { }
+        if (_pongMonitorTask is not null)
+        {
+            try { await _pongMonitorTask.ConfigureAwait(false); } catch { }
+            _pongMonitorTask = null;
+        }
         if (_statsLoop is not null)
         {
             try { await _statsLoop.ConfigureAwait(false); } catch { }
@@ -312,6 +331,7 @@ public sealed partial class TunnelEngine : IAsyncDisposable
             _routing.TearDownRoutes(_recovery);
 
         if (_tun2socks is not null) { await _tun2socks.DisposeAsync().ConfigureAwait(false); _tun2socks = null; }
+        if (_dnsForwarder is not null) { await _dnsForwarder.DisposeAsync().ConfigureAwait(false); _dnsForwarder = null; }
         if (_mixedProxy is not null) { await _mixedProxy.DisposeAsync().ConfigureAwait(false); _mixedProxy = null; }
         if (_pingtunnel is not null) { await _pingtunnel.DisposeAsync().ConfigureAwait(false); _pingtunnel = null; }
 
@@ -324,7 +344,7 @@ public sealed partial class TunnelEngine : IAsyncDisposable
         _pingtunnelConnections = 0;
         _store.ClearRecoveryState();
 
-        if (emitDisconnected)
+        if (emitDisconnected && !wasDisconnected)
         {
             EmitLog("engine", "INFO", "=== ОТКЛЮЧЕНО ===");
             SetStatus(ConnectionStatus.Disconnected, "Отключено");
@@ -388,6 +408,12 @@ public sealed partial class TunnelEngine : IAsyncDisposable
             {
                 _lastPongRttMs = ParseGoDurationMs(pongMatch.Groups[1].Value);
                 _fileLogger?.Write("pingtunnel", "INFO", line);
+                if (Interlocked.CompareExchange(ref _loggedFirstPong, 1, 0) == 0)
+                {
+                    EmitLog("engine", "INFO", $"Сервер отвечает! Первый pong: {_lastPongRttMs?.ToString("0.#") ?? "?"} мс");
+                    if (Interlocked.Exchange(ref _emittedNoPongWarning, 0) == 1)
+                        DiagnosticChanged?.Invoke(null);
+                }
                 return;
             }
 
@@ -490,6 +516,68 @@ public sealed partial class TunnelEngine : IAsyncDisposable
             if (args[i] is "-password" or "-encrypt-key" && i + 1 < args.Count) { list.Add("******"); i++; }
         }
         return string.Join(' ', list);
+    }
+
+    private async Task StartupPongMonitorAsync(TunnelProfile profile, PhysicalRouteInfo? physRoute, CancellationToken ct)
+    {
+        try
+        {
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(4);
+            while (DateTime.UtcNow < deadline && !ct.IsCancellationRequested)
+            {
+                if (_lastPongRttMs.HasValue)
+                    return;
+                await Task.Delay(200, ct).ConfigureAwait(false);
+            }
+
+            if (ct.IsCancellationRequested || _lastPongRttMs.HasValue)
+                return;
+
+            string warning;
+            if (physRoute is not null)
+            {
+                warning = await RunIcmpDiagnosticSummaryAsync(physRoute, ct).ConfigureAwait(false)
+                    ?? $"Нет ответа ICMP (0 pong) от {profile.ServerHost} за 4 сек. Проверьте key или запущен ли pingtunnel -type server.";
+            }
+            else
+            {
+                warning = $"Нет ответа ICMP (0 pong) от {profile.ServerHost} за 4 сек. Проверьте key или запущен ли pingtunnel -type server.";
+            }
+
+            if (ct.IsCancellationRequested || _lastPongRttMs.HasValue)
+                return;
+
+            Interlocked.Exchange(ref _emittedNoPongWarning, 1);
+            EmitLog("diag", "WARN", warning);
+            DiagnosticChanged?.Invoke(warning);
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            EmitLog("diag", "WARN", $"Ошибка автодиагностики pong: {ex.Message}");
+        }
+    }
+
+    private async Task<string?> RunIcmpDiagnosticSummaryAsync(PhysicalRouteInfo physRoute, CancellationToken ct)
+    {
+        if (physRoute.LocalAddress is not { } srcIp || IPAddress.IsLoopback(physRoute.ServerIp))
+            return null;
+
+        var srvPingTask = IcmpDiagnostics.PingFromSourceAsync(srcIp, physRoute.ServerIp, 1500, ct);
+        var ctrlPingTask = IcmpDiagnostics.PingFromSourceAsync(srcIp, IPAddress.Parse("1.1.1.1"), 1500, ct);
+        await Task.WhenAll(srvPingTask, ctrlPingTask).ConfigureAwait(false);
+        var srvPing = srvPingTask.Result;
+        var ctrlPing = ctrlPingTask.Result;
+
+        EmitLog("diag", "INFO", $"ICMP-диагностика с IF#{physRoute.InterfaceIndex} ({srcIp}): сервер {physRoute.ServerIp} -> {srvPing.Detail}; контроль 1.1.1.1 -> {ctrlPing.Detail}");
+
+        return (ctrlPing.Reachable, srvPing.Reachable) switch
+        {
+            (true, false) => $"Физический канал ({physRoute.InterfaceName}) работает (1.1.1.1: {ctrlPing.RoundTripMs} мс), но {physRoute.ServerIp} не отвечает даже на ICMP ({srvPing.Detail}). Проверьте доступность сервера с текущей сети/оператора.",
+            (true, true) => $"Сервер {physRoute.ServerIp} пингуется ({srvPing.RoundTripMs} мс), но pingtunnel получил 0 pong. Проверьте key/шифрование или запущен ли pingtunnel -type server (и sysctl net.ipv4.icmp_echo_ignore_all=1).",
+            (false, false) => $"ICMP не проходит на адаптере {physRoute.InterfaceName} (1.1.1.1: {ctrlPing.Detail}). Проверьте файрвол/провайдера.",
+            _ => null
+        };
     }
 
     private void SetStatus(ConnectionStatus status, string message)

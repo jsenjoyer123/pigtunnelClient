@@ -369,5 +369,95 @@ await RunTest("IcmpDiagnostics direct physical source ping to 1.1.1.1", async ()
     AssertTrue(res.Reachable, $"Expected 1.1.1.1 reachable from physical NIC {route.LocalAddress}, got: {res.Detail}");
 });
 
+// 13. DnsTcpForwarder tunnels UDP + TCP DNS queries over SOCKS5 TCP (RFC 1035 framing)
+await RunTest("DnsTcpForwarder UDP and TCP DNS over mock SOCKS5 TCP backend", async () =>
+{
+    var mockSocks = new TcpListener(IPAddress.Loopback, 0);
+    mockSocks.Start();
+    var socksPort = ((IPEndPoint)mockSocks.LocalEndpoint).Port;
+    using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+    // Mock SOCKS5 server that speaks RFC 1035 TCP DNS (2-byte length prefix + echoed txid with QR=1)
+    _ = Task.Run(async () =>
+    {
+        while (!cts.IsCancellationRequested)
+        {
+            var c = await mockSocks.AcceptTcpClientAsync(cts.Token);
+            _ = Task.Run(async () =>
+            {
+                using var _c = c;
+                await using var s = c.GetStream();
+                var greet = new byte[3];
+                await s.ReadExactlyAsync(greet, cts.Token);
+                await s.WriteAsync(new byte[] { 0x05, 0x00 }, cts.Token);
+                var head = new byte[4];
+                await s.ReadExactlyAsync(head, cts.Token);
+                int addrLen = head[3] switch { 1 => 4, 3 => s.ReadByte(), 4 => 16, _ => 0 };
+                var rest = new byte[addrLen + 2];
+                await s.ReadExactlyAsync(rest, cts.Token);
+                await s.WriteAsync(new byte[] { 0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0 }, cts.Token);
+
+                var lenBuf = new byte[2];
+                await s.ReadExactlyAsync(lenBuf, cts.Token);
+                var qLen = (lenBuf[0] << 8) | lenBuf[1];
+                var qBuf = new byte[qLen];
+                await s.ReadExactlyAsync(qBuf, cts.Token);
+
+                // Build minimal 16-byte DNS reply preserving Transaction ID & setting QR=1 (0x81 0x80)
+                var reply = new byte[16];
+                reply[0] = qBuf[0];
+                reply[1] = qBuf[1];
+                reply[2] = 0x81;
+                reply[3] = 0x80;
+                reply[12] = 203; reply[13] = 0; reply[14] = 113; reply[15] = 42;
+
+                var framed = new byte[2 + reply.Length];
+                framed[0] = 0;
+                framed[1] = (byte)reply.Length;
+                Buffer.BlockCopy(reply, 0, framed, 2, reply.Length);
+                await s.WriteAsync(framed, cts.Token);
+            }, cts.Token);
+        }
+    });
+
+    await using var fwd = new DnsTcpForwarder(socksPort, ["1.1.1.1"], IPAddress.Loopback, listenPort: 0);
+    AssertTrue(fwd.TryStart(out var err), $"DnsTcpForwarder failed to start: {err}");
+    AssertTrue(fwd.ListenPort > 0, "Expected non-zero bound DNS port");
+
+    // 13a. UDP DNS query -> RFC 1035 TCP over SOCKS5 -> UDP DNS response
+    using (var udp = new UdpClient())
+    {
+        var query = new byte[16];
+        query[0] = 0xAB; query[1] = 0xCD; query[2] = 0x01; query[3] = 0x00; query[5] = 0x01;
+        await udp.SendAsync(query, new IPEndPoint(IPAddress.Loopback, fwd.ListenPort), cts.Token);
+        var recv = await udp.ReceiveAsync(cts.Token);
+        AssertEqual(16, recv.Buffer.Length, "UDP DNS reply length");
+        AssertEqual((byte)0xAB, recv.Buffer[0], "UDP DNS txid[0]");
+        AssertEqual((byte)0xCD, recv.Buffer[1], "UDP DNS txid[1]");
+        AssertEqual((byte)0x81, recv.Buffer[2], "UDP DNS QR flag");
+        AssertEqual((byte)42, recv.Buffer[15], "UDP DNS payload marker");
+    }
+
+    // 13b. TCP DNS query -> SOCKS5 TCP passthrough
+    using (var tcp = new TcpClient())
+    {
+        await tcp.ConnectAsync(IPAddress.Loopback, fwd.ListenPort, cts.Token);
+        await using var stream = tcp.GetStream();
+        var framedQ = new byte[18];
+        framedQ[1] = 16; framedQ[2] = 0x12; framedQ[3] = 0x34;
+        await stream.WriteAsync(framedQ, cts.Token);
+        var respLen = new byte[2];
+        await stream.ReadExactlyAsync(respLen, cts.Token);
+        AssertEqual(16, (respLen[0] << 8) | respLen[1], "TCP DNS reply length");
+        var respBody = new byte[16];
+        await stream.ReadExactlyAsync(respBody, cts.Token);
+        AssertEqual((byte)0x12, respBody[0], "TCP DNS txid[0]");
+        AssertEqual((byte)0x34, respBody[1], "TCP DNS txid[1]");
+    }
+
+    AssertTrue(fwd.QueriesForwarded >= 2, $"Expected >=2 forwarded DNS queries, got {fwd.QueriesForwarded}");
+    mockSocks.Stop();
+});
+
 Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
 return failed == 0 ? 0 : 1;

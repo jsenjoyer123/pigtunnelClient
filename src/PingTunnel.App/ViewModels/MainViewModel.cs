@@ -121,6 +121,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         _engine.StatusChanged += OnEngineStatusChanged;
         _engine.LogAdded += OnEngineLogAdded;
         _engine.StatsUpdated += OnEngineStatsUpdated;
+        _engine.DiagnosticChanged += OnEngineDiagnosticChanged;
 
         var saved = _store.LoadProfiles().FirstOrDefault();
         UriText = saved is not null ? PingTunnelUriParser.ToUri(saved) : string.Empty;
@@ -391,6 +392,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         _engine.StatusChanged -= OnEngineStatusChanged;
         _engine.LogAdded -= OnEngineLogAdded;
         _engine.StatsUpdated -= OnEngineStatsUpdated;
+        _engine.DiagnosticChanged -= OnEngineDiagnosticChanged;
     }
 
     private void PasteFromClipboard()
@@ -582,6 +584,22 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             UptimeText = stats.Uptime.ToString(@"hh\:mm\:ss");
             SpeedText = $"↓ {FormatRate(stats.RxBytesPerSec)}   ↑ {FormatRate(stats.TxBytesPerSec)}";
             RttText = stats.ServerRttMs.HasValue ? $"{stats.ServerRttMs.Value:0.#} ms" : "нет pong";
+        });
+    }
+
+    private void OnEngineDiagnosticChanged(string? warning)
+    {
+        RunOnUi(() =>
+        {
+            if (IsProbing) return;
+            if (!string.IsNullOrWhiteSpace(warning))
+            {
+                ProbeResultText = $"⚠ {warning}";
+            }
+            else if (ProbeResultText.StartsWith("⚠ ", StringComparison.Ordinal))
+            {
+                ProbeResultText = string.Empty;
+            }
         });
     }
 

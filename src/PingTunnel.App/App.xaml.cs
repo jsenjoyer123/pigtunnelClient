@@ -169,7 +169,13 @@ public partial class App : System.Windows.Application
             _viewModel.IsVpnMode = true;
             if (!_viewModel.IsVpnMode || _viewModel.BuildProfileForConnect()?.Mode != TunnelMode.Vpn)
                 throw new Exception("Switching back to VPN mode failed!");
-            _viewModel.IsProxyMode = true;
+
+            // Verify mode=system_proxy URI selects Proxy mode automatically
+            _viewModel.UriText = "pingtunnel://203.0.113.10?lport=18190&mode=system_proxy&key=123456";
+            if (!_viewModel.IsUriValid || !_viewModel.IsProxyMode || _viewModel.IsVpnMode)
+                throw new Exception("mode=system_proxy URI did not select Proxy mode!");
+            if (_viewModel.BuildProfileForConnect()?.Mode != TunnelMode.SystemProxy)
+                throw new Exception("mode=system_proxy URI did not build SystemProxy profile!");
 
             // 2. Flood 250 log lines from background threads while logs drawer is collapsed AND expanded
             _viewModel.IsLogsExpanded = false;

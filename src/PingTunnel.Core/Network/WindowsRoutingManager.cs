@@ -186,12 +186,29 @@ public sealed class WindowsRoutingManager
         bool blockIpv6,
         CancellationToken ct)
     {
-        // Use numeric tunIfIndex in netsh so Windows locale / renamed adapter names can never break it
-        await RunProcessLoggedAsync(
-            "netsh.exe",
-            $"interface ipv4 set address name={tunIfIndex} source=static address={TunIpv4Address} mask={TunIpv4Mask} store=active",
-            ct,
-            ignoreError: false).ConfigureAwait(false);
+        // Use numeric tunIfIndex in netsh so Windows locale / renamed adapter names can never break it.
+        // Retry briefly in case Wintun's IPv4 subinterface is still finishing NSI registration.
+        Exception? lastAddrErr = null;
+        for (var attempt = 1; attempt <= 4; attempt++)
+        {
+            try
+            {
+                await RunProcessLoggedAsync(
+                    "netsh.exe",
+                    $"interface ipv4 set address name={tunIfIndex} source=static address={TunIpv4Address} mask={TunIpv4Mask} store=active",
+                    ct,
+                    ignoreError: false).ConfigureAwait(false);
+                lastAddrErr = null;
+                break;
+            }
+            catch (Exception ex) when (attempt < 4 && !ct.IsCancellationRequested)
+            {
+                lastAddrErr = ex;
+                _log($"netsh set address попытка {attempt}/4 не удалась ({ex.Message}) — повтор через 350 мс...");
+                await Task.Delay(350, ct).ConfigureAwait(false);
+            }
+        }
+        if (lastAddrErr is not null) throw lastAddrErr;
 
         await RunProcessLoggedAsync(
             "netsh.exe",
