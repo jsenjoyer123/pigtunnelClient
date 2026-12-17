@@ -214,7 +214,7 @@ index 0000000..6863b56
 +	if cerr := raw.Control(func(fd uintptr) {
 +		var b [4]byte
 +		binary.BigEndian.PutUint32(b[:], uint32(icmpInterfaceIndex))
-+		idx := *(*int)(unsafe.Pointer(&b[0]))
++		idx := int(*(*int32)(unsafe.Pointer(&b[0])))
 +		serr = syscall.SetsockoptInt(syscall.Handle(fd), syscall.IPPROTO_IP, winIPUnicastIf, idx)
 +	}); cerr != nil {
 +		c.Close()

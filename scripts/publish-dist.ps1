@@ -13,7 +13,7 @@ $existing = Get-Process -Name PingTunnelClient -ErrorAction SilentlyContinue
 if ($existing) {
     Write-Host "Requesting graceful exit from running PingTunnelClient via IPC..."
     try {
-        $pipe = New-Object System.IO.Pipes.NamedPipeClientStream(".", "PingTunnelWindowsClientIpcPipe_v1", [System.IO.Pipes.PipeDirection]::Out)
+        $pipe = New-Object System.IO.Pipes.NamedPipeClientStream(".", "PingTunnelClientWindows_IpcPipe_v1", [System.IO.Pipes.PipeDirection]::Out)
         $pipe.Connect(1000)
         $writer = New-Object System.IO.StreamWriter($pipe, [Text.UTF8Encoding]::new($false))
         $writer.Write("__EXIT__")
